@@ -153,22 +153,29 @@ const INFINITE_LOOP: &str = "The HTTP server returned a redirect error that woul
 /// One request with urllib's redirect rules: GET follows 301/302/303/307/308, POST follows 301/302/303 as a GET
 /// without body and stops at 307/308; a URL visited 4 times or 10 redirects end in an HTTPError with the 30x code.
 /// The response comes back unread: the caller reads the body only when it needs it.
-fn request(url: &str, body: Option<&Value>, timeout: f64) -> Result<Resp, HttpErr> {
+fn request(url: &str, body: Option<&Value>, timeout: f64, mut json: bool) -> Result<Resp, HttpErr> {
     let agent = agent(timeout);
     let mut url = url.to_string();
     let mut body = body.cloned();
     let mut visited: Vec<(String, u32)> = Vec::new();
     loop {
         check_url(&url)?;
+        // One connection per request, closed by the server after its answer (what urllib always sent). Without it
+        // a keep-alive server waits for the next request on a socket we close with the body unread, and logs a
+        // ConnectionResetError for every health check.
         let res = match &body {
             Some(b) => agent
                 .post(&url)
                 .header("Content-Type", "application/json")
+                .header("Connection", "close")
                 .send(serde_json::to_vec(b).unwrap_or_default()),
-            None => agent
+            // health checks and the monitor's reads send no Content-Type, as they never did
+            None if json => agent
                 .get(&url)
                 .header("Content-Type", "application/json")
+                .header("Connection", "close")
                 .call(),
+            None => agent.get(&url).header("Connection", "close").call(),
         };
         let res = res.map_err(map_err)?;
         let status = res.status();
@@ -221,6 +228,7 @@ fn request(url: &str, body: Option<&Value>, timeout: f64) -> Result<Resp, HttpEr
         }
         url = new;
         body = None;
+        json = false; // a redirected request drops the content headers
     }
 }
 
@@ -286,7 +294,7 @@ fn parse_json(body: &[u8]) -> Result<Value, HttpErr> {
 
 /// POST when there is a body, JSON in and out, `{}` for an empty body.
 pub fn http_json(url: &str, body: Option<&Value>, timeout: f64) -> Result<Value, HttpErr> {
-    let r = request(url, body, timeout)?;
+    let r = request(url, body, timeout, true)?;
     let (status, reason, url) = (r.status, r.reason.clone(), r.url.clone());
     let bytes = r.body()?;
     if !(200..300).contains(&status) {
@@ -305,7 +313,12 @@ pub fn http_json(url: &str, body: Option<&Value>, timeout: f64) -> Result<Value,
 
 /// The service answers on its health path with a status below 500 (the body is not read).
 pub fn healthy(port: &str, health: &str) -> bool {
-    match request(&format!("http://127.0.0.1:{port}{health}"), None, 2.0) {
+    match request(
+        &format!("http://127.0.0.1:{port}{health}"),
+        None,
+        2.0,
+        false,
+    ) {
         Ok(r) => r.status < 500,
         Err(_) => false,
     }
@@ -313,7 +326,7 @@ pub fn healthy(port: &str, health: &str) -> bool {
 
 /// The monitor's fetch: JSON if it parses, else the body as text; None on any error or non-2xx status.
 pub fn get(url: &str, timeout: f64) -> Option<Value> {
-    let r = request(url, None, timeout).ok()?;
+    let r = request(url, None, timeout, false).ok()?;
     if !(200..300).contains(&r.status) {
         return None;
     }

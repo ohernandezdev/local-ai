@@ -183,6 +183,9 @@ class H(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         if n:
             self.rfile.read(n)
+        with open(routes_file + ".log", "a") as f:     # the requests, compared between both CLIs
+            f.write(f"{port} {self.command} {self.path} Connection: {self.headers.get('Connection')} "
+                    f"Content-Type: {self.headers.get('Content-Type')} body: {n > 0}\n")
         routes = json.load(open(routes_file))
         r = (routes.get(self.command + " " + self.path) or routes.get(self.path) or routes.get(self.path.split("?")[0])
              or {"status": 404, "body": "not found"})
@@ -291,13 +294,18 @@ def services_phase(tmp, py, rs, rec):
             for cmd in cmds:
                 out = []
                 for impl in (py, rs):
-                    for f in tmp.glob("routes-*.n"):
+                    for f in [*tmp.glob("routes-*.n"), *tmp.glob("routes-*.log")]:
                         f.unlink()
                     if isinstance(cmd, str):
                         lai = " ".join(f"'{x}'" for x in impl)
-                        out.append(run(["bash", "-c", cmd.replace('"$LAI"', lai)], env, tmp))
+                        code, so, se = run(["bash", "-c", cmd.replace('"$LAI"', lai)], env, tmp)
                     else:
-                        out.append(run(impl + cmd, env, tmp))
+                        code, so, se = run(impl + cmd, env, tmp)
+                    # the HTTP requests it made (method, path, headers that matter) are part of the comparison
+                    # GET / never comes from the CLI here (Firecrawl is off): it is a desktop tool probing new ports
+                    reqs = "".join(line for f in sorted(tmp.glob("routes-*.log"))
+                                   for line in f.read_text().splitlines(True) if " GET / " not in line)
+                    out.append((code, f"{so}--- requests\n{reqs}", se))
                 rec(f"services/{name}: {cmd if isinstance(cmd, str) else 'local-ai ' + ' '.join(cmd)}", *out[0], *out[1])
     finally:
         for p in procs:
