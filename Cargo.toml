@@ -1,0 +1,23 @@
+[package]
+name = "local-ai"
+version = "0.1.0"
+edition = "2024"
+description = "Start, stop and inspect local AI services that share one GPU (llama.cpp router, ComfyUI, Firecrawl)"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "local-ai"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+ratatui = "0.30"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = { version = "1", features = ["preserve_order"] }
+ureq = { version = "3", default-features = false }
+
+[profile.release]
+strip = true
+lto = "thin"
