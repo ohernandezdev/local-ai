@@ -95,23 +95,28 @@ impl World {
 
     /// A process named llama-server (comm and argv[0]), owned by this user, in this test's cgroup.
     fn fake_llama_server(&mut self) -> u32 {
-        let p = spawn_helper("sleep:300", self.tmp.path(), Some("llama-server"), true);
+        self.fake_llm("llama-server")
+    }
+
+    /// A process with this name (comm and argv[0]), owned by this user, in this test's cgroup.
+    fn fake_llm(&mut self, name: &str) -> u32 {
+        let p = spawn_helper("sleep:300", self.tmp.path(), Some(name), true);
         let pid = p.id();
         self.procs.push(p);
         for _ in 0..100 {
             if std::fs::read_to_string(format!("/proc/{pid}/comm"))
                 .unwrap_or_default()
                 .trim()
-                == "llama-server"
+                == name
             {
                 std::thread::sleep(Duration::from_millis(200));
                 let st = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-                assert!(!st.contains("State:\tZ"), "fake llama-server exited");
+                assert!(!st.contains("State:\tZ"), "fake {name} exited");
                 return pid;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("fake llama-server did not start");
+        panic!("fake {name} did not start");
     }
 
     fn our_scopes(&self) -> Vec<String> {
@@ -289,6 +294,29 @@ fn run_without_a_command_is_bad_usage() {
 }
 
 // ---- one LLM at a time ----
+
+#[test]
+fn other_engines_are_refused() {
+    if !need_systemd() {
+        return;
+    }
+    for name in ["strata-host", "basalt", "basalt-vision"] {
+        let mut w = world();
+        let pid = w.fake_llm(name);
+        let r = w.cli(&["run", "--", "true"], None);
+        assert_eq!(r.code, 3, "{name}: {}", r.stderr);
+        assert!(
+            r.stderr.contains("another LLM is already running"),
+            "{name}: {}",
+            r.stderr
+        );
+        assert!(
+            r.stderr.contains(&format!("pid {pid}  {name}  ")),
+            "{name}: {}",
+            r.stderr
+        );
+    }
+}
 
 #[test]
 fn duplicate_llm_is_refused_and_force_overrides() {
