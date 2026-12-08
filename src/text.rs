@@ -7,6 +7,9 @@ use serde_json::{Map, Value};
 
 pub type Obj = Map<String, Value>;
 
+/// Prefix of the tagged string that stands for an inf/nan float (see `float_value`).
+const NONFINITE: &str = "\u{0}float:";
+
 /// Float text: shortest round-trip digits, exponent form outside 1e-4 <= |x| < 1e16.
 pub fn float_repr(x: f64) -> String {
     if x.is_nan() {
@@ -115,8 +118,15 @@ pub fn parse_float(s: &str) -> Option<f64> {
     if t.is_empty() || t.contains(char::is_whitespace) {
         return None;
     }
-    let t = t.replace('_', "");
-    t.parse::<f64>().ok()
+    let b = t.as_bytes();
+    for (k, c) in b.iter().enumerate() {
+        if *c == b'_'
+            && !(k > 0 && k + 1 < b.len() && b[k - 1].is_ascii_digit() && b[k + 1].is_ascii_digit())
+        {
+            return None;
+        }
+    }
+    t.replace('_', "").parse::<f64>().ok()
 }
 
 /// Whitespace for strip/split: Unicode whitespace plus the ASCII separators 0x1c-0x1f.
@@ -218,6 +228,7 @@ pub fn truthy(v: &Value) -> bool {
 pub fn as_f64(v: &Value) -> Option<f64> {
     match v {
         Value::Number(n) => n.as_f64(),
+        Value::String(s) if s.starts_with(NONFINITE) => s[NONFINITE.len()..].parse().ok(),
         Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
         _ => None,
     }
@@ -234,8 +245,80 @@ pub fn num_str(n: &serde_json::Number) -> String {
 /// Text form of a value: strings raw, everything else as `repr`.
 pub fn show(v: &Value) -> String {
     match v {
+        Value::String(s) if s.starts_with(NONFINITE) => s[NONFINITE.len()..].to_string(),
         Value::String(s) => s.clone(),
         _ => repr(v),
+    }
+}
+
+/// Python type name of a JSON value, for error messages.
+pub fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(n) if n.is_f64() => "float",
+        Value::Number(_) => "int",
+        Value::String(s) if s.starts_with(NONFINITE) => "float",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
+    }
+}
+
+/// Iterate a value the way a `for` loop does: list items, dict keys, string characters; anything else is a
+/// TypeError (exit 1).
+pub fn iterate(v: &Value) -> Vec<Value> {
+    match v {
+        Value::Array(a) => a.clone(),
+        Value::Object(o) => o.keys().map(|k| Value::String(k.clone())).collect(),
+        Value::String(s) => s.chars().map(|c| Value::String(c.to_string())).collect(),
+        other => crate::crash(
+            "TypeError",
+            &format!("'{}' object is not iterable", type_name(other)),
+        ),
+    }
+}
+
+/// `v.get(k)` on something that must be a dict (AttributeError otherwise).
+pub fn dict_get<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+    match v {
+        Value::Object(o) => o.get(k),
+        other => crate::crash(
+            "AttributeError",
+            &format!("'{}' object has no attribute 'get'", type_name(other)),
+        ),
+    }
+}
+
+/// `len(v)`.
+pub fn len_of(v: &Value) -> usize {
+    match v {
+        Value::Array(a) => a.len(),
+        Value::Object(o) => o.len(),
+        Value::String(s) => s.chars().count(),
+        other => crate::crash(
+            "TypeError",
+            &format!("object of type '{}' has no len()", type_name(other)),
+        ),
+    }
+}
+
+/// A value under a width spec (`{v:<8}`): booleans print as 1/0, None and containers cannot be formatted.
+pub fn spec(v: &Value) -> String {
+    match v {
+        Value::Bool(b) => if *b { "1" } else { "0" }.into(),
+        Value::Null | Value::Array(_) | Value::Object(_) => {
+            let t = match v {
+                Value::Null => "NoneType",
+                Value::Array(_) => "list",
+                _ => "dict",
+            };
+            crate::crash(
+                "TypeError",
+                &format!("unsupported format string passed to {t}.__format__"),
+            )
+        }
+        other => show(other),
     }
 }
 
@@ -245,6 +328,7 @@ pub fn repr(v: &Value) -> String {
         Value::Null => "None".into(),
         Value::Bool(b) => if *b { "True" } else { "False" }.into(),
         Value::Number(n) => num_str(n),
+        Value::String(s) if s.starts_with(NONFINITE) => s[NONFINITE.len()..].to_string(),
         Value::String(s) => quoted(s),
         Value::Array(a) => format!("[{}]", a.iter().map(repr).collect::<Vec<_>>().join(", ")),
         Value::Object(o) => format!(
@@ -330,6 +414,11 @@ fn dump_into(v: &Value, indent: Option<usize>, level: usize, out: &mut String) {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => out.push_str(&json_num(n)),
+        Value::String(s) if s.starts_with(NONFINITE) => out.push_str(match &s[NONFINITE.len()..] {
+            "inf" => "Infinity",
+            "-inf" => "-Infinity",
+            _ => "NaN",
+        }),
         Value::String(s) => json_str(s, out),
         Value::Array(a) => {
             if a.is_empty() {
@@ -382,11 +471,12 @@ pub fn dumps(v: &Value) -> String {
     s
 }
 
-/// A float that keeps its float type in JSON (`1.0`, not `1`). Non-finite values become null.
+/// A float that keeps its float type in JSON (`1.0`, not `1`). JSON numbers cannot hold inf/nan, so those become a
+/// tagged string that the printers write as `Infinity`/`NaN` (JSON) or `inf`/`nan` (text).
 pub fn float_value(x: f64) -> Value {
     serde_json::Number::from_f64(x)
         .map(Value::Number)
-        .unwrap_or(Value::Null)
+        .unwrap_or_else(|| Value::String(format!("{NONFINITE}{}", float_repr(x))))
 }
 
 /// Shell-quote one word.

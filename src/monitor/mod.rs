@@ -14,7 +14,7 @@ use crate::system;
 use crate::text::{self, Obj, show, truthy};
 use journal::Journal;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -33,11 +33,12 @@ pub struct Targets {
 impl Targets {
     fn from(cfg: &Config) -> Self {
         let unit = |name: &str, default: &str| {
-            let u = &cfg.svc(name).unit;
+            let svc = cfg.svc(name);
+            let u = if svc.has_unit() { svc.unit_arg() } else { "" };
             if u.is_empty() {
                 default.to_string()
             } else {
-                u.clone()
+                u.to_string()
             }
         };
         Targets {
@@ -262,10 +263,23 @@ fn snapshot(j: &Shared, t: &Targets) -> Value {
             _ => json!([]),
         };
         let mut mstate = Obj::new();
-        for m in models.as_array().into_iter().flatten() {
-            let id = m
-                .get("id")
-                .unwrap_or_else(|| crate::crash("KeyError", "'id'"));
+        for m in text::iterate(&models) {
+            let id = match &m {
+                Value::Object(o) => o
+                    .get("id")
+                    .unwrap_or_else(|| crate::crash("KeyError", "'id'")),
+                Value::Array(_) => crate::crash(
+                    "TypeError",
+                    "list indices must be integers or slices, not str",
+                ),
+                Value::String(_) => {
+                    crate::crash("TypeError", "string indices must be integers, not 'str'")
+                }
+                other => crate::crash(
+                    "TypeError",
+                    &format!("'{}' object is not subscriptable", text::type_name(other)),
+                ),
+            };
             let st = match m.get("status") {
                 None => Value::Null,
                 Some(Value::Object(o)) => o.get("value").cloned().unwrap_or(Value::Null),
@@ -301,11 +315,19 @@ fn snapshot(j: &Shared, t: &Targets) -> Value {
                     "n_prompt_tokens_cache",
                     "n_prompt_tokens_processed",
                 ] {
-                    slot.insert(k.into(), s0.get(k).cloned().unwrap_or(Value::Null));
+                    slot.insert(
+                        k.into(),
+                        text::dict_get(s0, k).cloned().unwrap_or(Value::Null),
+                    );
                 }
                 // remember prompt/cache size per task to join with the finished-request timings
                 if truthy(&slot["is_processing"])
-                    && let Some(task) = slot["id_task"].as_i64()
+                    && let Some(task) = slot["id_task"].as_i64().or_else(|| {
+                        slot["id_task"]
+                            .as_f64()
+                            .filter(|f| f.fract() == 0.0)
+                            .map(|f| f as i64)
+                    })
                 {
                     let mut g = j.lock().unwrap();
                     let p = g.partial.entry(task).or_default();
@@ -326,22 +348,44 @@ fn snapshot(j: &Shared, t: &Targets) -> Value {
         let st = http::get(&format!("{}/system_stats", t.comfy()), 1.5)
             .filter(truthy)
             .unwrap_or(json!({}));
-        let len = |v: &Value, k: &str| {
-            v.get(k)
-                .map(|x| x.as_array().map(Vec::len).unwrap_or(0))
-                .unwrap_or(0)
-        };
-        let dev = st
-            .get("devices")
-            .filter(|d| truthy(d))
-            .and_then(|d| d.get(0))
+        let list = json!([]);
+        let len = |v: &Value, k: &str| text::len_of(text::dict_get(v, k).unwrap_or(&list));
+        let (running, pending) = (len(&q, "queue_running"), len(&q, "queue_pending"));
+        let devices = text::dict_get(&st, "devices")
             .cloned()
-            .unwrap_or(json!({}));
-        let vram_free = dev.get("vram_free").and_then(text::as_f64).unwrap_or(0.0);
+            .unwrap_or(Value::Null);
+        let dev = if truthy(&devices) {
+            match &devices {
+                Value::Array(a) => a[0].clone(),
+                Value::String(s) => json!(s.chars().next().map(String::from).unwrap_or_default()),
+                Value::Object(o) => o
+                    .get("0")
+                    .cloned()
+                    .unwrap_or_else(|| crate::crash("KeyError", "0")),
+                other => crate::crash(
+                    "TypeError",
+                    &format!("'{}' object is not subscriptable", text::type_name(other)),
+                ),
+            }
+        } else {
+            json!({})
+        };
+        let vf = text::dict_get(&dev, "vram_free")
+            .cloned()
+            .unwrap_or(json!(0));
+        let vram_free = text::as_f64(&vf).unwrap_or_else(|| {
+            crate::crash(
+                "TypeError",
+                &format!(
+                    "unsupported operand type(s) for /: '{}' and 'float'",
+                    text::type_name(&vf)
+                ),
+            )
+        });
         let last = j.lock().unwrap().comfy_last;
         s.insert(
             "comfy".into(),
-            json!({"running": len(&q, "queue_running"), "pending": len(&q, "queue_pending"),
+            json!({"running": running, "pending": pending,
                    "vram_free_gb": text::float_value(text::round_to(vram_free / 1e9, 1)),
                    "last_s": last.map(text::float_value)}),
         );
@@ -380,10 +424,7 @@ fn kind(v: &Value) -> &'static str {
 
 /// One NDJSON line, flushed; false once stdout is gone (the reader quit).
 fn out(v: &Value) -> bool {
-    let mut so = std::io::stdout().lock();
-    writeln!(so, "{}", text::dumps(v))
-        .and_then(|_| so.flush())
-        .is_ok()
+    crate::out::line_now(&text::dumps(v))
 }
 
 /// NDJSON event stream for agents: one JSON object per line, flushed immediately.
@@ -463,10 +504,10 @@ pub fn main(args: &[String], cfg: &Config) -> i32 {
         let mut s = snapshot(&j, &t);
         if has("--json") {
             s.as_object_mut().unwrap().shift_remove("log");
-            println!("{}", text::dumps_pretty(&s));
+            crate::say!("{}", text::dumps_pretty(&s));
         } else {
             for (line, _) in frame_lines(&s, 160, 60, false, &t.ports) {
-                println!("{line}");
+                crate::say!("{line}");
             }
         }
         return 0;

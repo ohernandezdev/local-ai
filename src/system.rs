@@ -135,6 +135,9 @@ pub fn run_stdout(cmd: &[&str], timeout: Option<Duration>) -> Option<String> {
 /// Executable lookup in $PATH.
 pub fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var("PATH").unwrap_or_else(|_| "/bin:/usr/bin".into());
+    if path.is_empty() {
+        return None;
+    }
     if name.contains('/') {
         let p = PathBuf::from(name);
         return is_exec(&p).then_some(p);
@@ -351,7 +354,7 @@ pub fn stray(cfg: &Config, svc: &Service) -> Option<Value> {
             "systemctl",
             "--user",
             "show",
-            &svc.unit,
+            svc.unit_arg(),
             "-p",
             "MainPID",
             "--value",
@@ -373,7 +376,7 @@ pub fn unit_active(svc: &Service) -> Option<bool> {
     if !svc.has_unit() {
         return None;
     }
-    let out = run(&["systemctl", "--user", "is-active", &svc.unit], None).stdout;
+    let out = run(&["systemctl", "--user", "is-active", svc.unit_arg()], None).stdout;
     Some(text::strip(&out) == "active")
 }
 

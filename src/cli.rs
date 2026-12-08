@@ -105,9 +105,9 @@ fn round1(v: &Value) -> Result<Value, CheckErr> {
 
 fn emit(obj: &Value, as_json: bool, txt: &str) {
     if as_json {
-        println!("{}", text::dumps_pretty(obj));
+        crate::say!("{}", text::dumps_pretty(obj));
     } else {
-        println!("{txt}");
+        crate::say!("{txt}");
     }
 }
 
@@ -203,7 +203,14 @@ fn llm_models(cfg: &Config) -> Vec<Value> {
         )
     };
     let body = match std::fs::read(ini) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Ok(b) => String::from_utf8(b).unwrap_or_else(|e| {
+            let at = e.utf8_error().valid_up_to();
+            let byte = e.as_bytes()[at];
+            crash(
+                "UnicodeDecodeError",
+                &format!("'utf-8' codec can't decode byte 0x{byte:02x} in position {at}: invalid start byte"),
+            )
+        }),
         Err(e) => crash(system::os_error_name(&e), &system::os_error_text(&e, ini)),
     };
     let sec = Regex::new(r"^\[(.+)\]").unwrap();
@@ -281,7 +288,7 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool) {
     for name in expand(cfg, target, "llm") {
         let svc = cfg.svc(&name);
         if name == "firecrawl" {
-            println!("firecrawl: starting (docker compose up -d) ...");
+            crate::say!("firecrawl: starting (docker compose up -d) ...");
             let r = run(&["docker", "compose", "up", "-d"], Some(firecrawl_dir(cfg)));
             if r.code != 0 {
                 die(
@@ -310,7 +317,7 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool) {
                 );
             }
             if let Some(s) = &st {
-                println!(
+                crate::say!(
                     "{name}: port {} is held by an unmanaged process (pid {}: {}); stopping it first",
                     svc.port,
                     show(&s["pid"]),
@@ -322,18 +329,18 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool) {
             for o in ["llm", "comfy"].into_iter().filter(|o| *o != name) {
                 let osvc = cfg.svc(o);
                 if system::unit_active(osvc) == Some(true) {
-                    println!("{o}: stopping (shares the GPU with {name})");
+                    crate::say!("{o}: stopping (shares the GPU with {name})");
                 }
                 let st = system::stray(cfg, osvc);
                 match &st {
                     Some(s) if may_stop(s, force) => {
-                        println!(
+                        crate::say!(
                             "{o}: stopping unmanaged process pid {} (shares the GPU with {name})",
                             show(&s["pid"])
                         );
                         system::kill(pid_of(s), 15);
                     }
-                    Some(s) => println!(
+                    Some(s) => crate::say!(
                         "{o}: port {} is held by pid {} ({}), not llama-server/ComfyUI; left running",
                         osvc.port,
                         show(&s["pid"]),
@@ -342,8 +349,8 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool) {
                     None => {}
                 }
             }
-            println!("{name}: starting ...");
-            let r = run(&["systemctl", "--user", "start", &svc.unit], None);
+            crate::say!("{name}: starting ...");
+            let r = run(&["systemctl", "--user", "start", svc.unit_arg()], None);
             if r.code != 0 {
                 die(
                     &format!(
@@ -363,7 +370,7 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool) {
                 );
             }
             if healthy(cfg, &name) {
-                println!(
+                crate::say!(
                     "{name}: up at http://127.0.0.1:{}  ({}s)",
                     svc.port,
                     text::fmt_f(now() - t0, 0)
@@ -380,7 +387,7 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool) {
         }
     }
     if expand(cfg, target, "llm").iter().any(|s| s == "llm") {
-        println!(
+        crate::say!(
             "llm: models load on first request, or now with: local-ai load <model>  (see: local-ai models)"
         );
     }
@@ -402,14 +409,14 @@ fn cmd_down(cfg: &Config, target: Option<&str>, force: bool) {
         if name == "firecrawl" {
             let r = run(&["docker", "compose", "down"], Some(firecrawl_dir(cfg)));
             if r.code == 0 {
-                println!("firecrawl: stopped");
+                crate::say!("firecrawl: stopped");
             } else {
-                println!("firecrawl: stop failed\n{}", text::tail(&r.stdout, 800));
+                crate::say!("firecrawl: stop failed\n{}", text::tail(&r.stdout, 800));
             }
             continue;
         }
         let was = system::unit_active(svc);
-        run(&["systemctl", "--user", "stop", &svc.unit], None);
+        run(&["systemctl", "--user", "stop", svc.unit_arg()], None);
         let mut st = system::stray(cfg, svc);
         if let Some(s) = &st {
             if !may_stop(s, force) {
@@ -417,11 +424,11 @@ fn cmd_down(cfg: &Config, target: Option<&str>, force: bool) {
                 st = None;
             } else {
                 system::kill(pid_of(s), 15);
-                println!("{name}: stopped unmanaged process pid {}", show(&s["pid"]));
+                crate::say!("{name}: stopped unmanaged process pid {}", show(&s["pid"]));
             }
         }
         let stopped = was == Some(true) || st.is_some();
-        println!(
+        crate::say!(
             "{name}: {}",
             if stopped {
                 "stopped"
@@ -464,7 +471,7 @@ fn cmd_status(cfg: &Config, as_json: bool) {
             e.insert("loaded_models".into(), Value::Array(loaded_llm(cfg)));
         }
         if s.name == "llm" {
-            let mut m = match memory::unit_memory(&s.unit) {
+            let mut m = match memory::unit_memory(s.unit_arg()) {
                 Value::Object(o) => o,
                 _ => unreachable!(),
             };
@@ -585,63 +592,87 @@ fn gpu_line(g: &Obj) -> String {
 fn cmd_models(cfg: &Config, as_json: bool) {
     let llm = llm_models(cfg);
     let mut pipes = Vec::new();
-    let pipelines = match &cfg.pipelines {
-        Value::Array(a) => a.clone(),
-        _ => crash("TypeError", "string indices must be integers, not 'str'"),
-    };
-    for p in &pipelines {
-        let Value::Object(po) = p else {
-            crash("TypeError", "pipelines entries must be tables")
+    for p in text::iterate(&cfg.pipelines) {
+        let po = match &p {
+            Value::Object(o) => o,
+            Value::Array(_) => crash(
+                "TypeError",
+                "list indices must be integers or slices, not str",
+            ),
+            Value::String(_) => crash("TypeError", "string indices must be integers, not 'str'"),
+            other => crash(
+                "TypeError",
+                &format!("'{}' object is not subscriptable", type_name(other)),
+            ),
         };
         let files = po
             .get("files")
             .unwrap_or_else(|| crash("KeyError", "'files'"));
-        let present = match files {
-            Value::Array(fs) => fs.iter().all(|f| cfg.comfy_models.join(show(f)).exists()),
-            Value::String(s) => s
-                .chars()
-                .all(|c| cfg.comfy_models.join(c.to_string()).exists()),
-            _ => crash("TypeError", "'files' is not iterable"),
-        };
+        let mut present = true;
+        for f in text::iterate(files) {
+            let Value::String(f) = f else {
+                crash(
+                    "TypeError",
+                    &format!(
+                        "unsupported operand type(s) for /: 'PosixPath' and '{}'",
+                        type_name(&f)
+                    ),
+                )
+            };
+            if !cfg.comfy_models.join(&f).exists() {
+                present = false;
+                break;
+            }
+        }
         let mut o = po.clone();
         o.insert("installed".into(), json!(present));
         pipes.push(Value::Object(o));
     }
+    let listdir = |d: &Path| -> Vec<std::path::PathBuf> {
+        let rd = std::fs::read_dir(d)
+            .unwrap_or_else(|e| crash(system::os_error_name(&e), &system::os_error_text(&e, d)));
+        let mut v: Vec<_> = rd
+            .map(|e| {
+                e.unwrap_or_else(|e| {
+                    crash(system::os_error_name(&e), &system::os_error_text(&e, d))
+                })
+                .path()
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let utf8_name = |p: &Path| -> String {
+        let n = p.file_name().unwrap_or_default();
+        n.to_str().map(String::from).unwrap_or_else(|| {
+            crash(
+                "UnicodeEncodeError",
+                "'utf-8' codec can't encode characters: surrogates not allowed",
+            )
+        })
+    };
     let mut files = Obj::new();
     if cfg.comfy_models.exists() {
-        let mut dirs: Vec<_> = std::fs::read_dir(&cfg.comfy_models)
-            .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).collect())
-            .unwrap_or_default();
-        dirs.sort();
-        for d in dirs {
+        for d in listdir(&cfg.comfy_models) {
             if !d.is_dir() {
                 continue;
             }
-            let mut entries: Vec<_> = std::fs::read_dir(&d)
-                .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).collect())
-                .unwrap_or_default();
-            entries.sort();
             let mut items = Vec::new();
-            for f in entries {
-                let name = f
+            for f in listdir(&d) {
+                let raw = f
                     .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let suffix = match name.rfind('.') {
-                    Some(i) if i > 0 && i < name.len() - 1 => &name[i..],
-                    _ => "",
-                };
-                if f.is_file() && [".safetensors", ".gguf", ".ckpt", ".pt"].contains(&suffix) {
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                if f.is_file()
+                    && [".safetensors", ".gguf", ".ckpt", ".pt"].contains(&paths::suffix(&raw))
+                {
                     let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
-                    items.push(json!({"file": name, "size_gb": text::float_value(text::round_to(size as f64 / 1e9, 1))}));
+                    items.push(json!({"file": utf8_name(&f), "size_gb": text::float_value(text::round_to(size as f64 / 1e9, 1))}));
                 }
             }
             if !items.is_empty() {
-                let dn = d
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                files.insert(dn, Value::Array(items));
+                files.insert(utf8_name(&d), Value::Array(items));
             }
         }
     }
@@ -651,7 +682,7 @@ fn cmd_models(cfg: &Config, as_json: bool) {
     for m in &llm {
         lines.push(format!(
             "  {} {}  {}",
-            text::ljust(&show(&m["id"]), 28),
+            text::ljust(&text::spec(&m["id"]), 28),
             text::rjust(&format!("{} GB", show(&m["size_gb"])), 8),
             show(&m["status"])
         ));
@@ -659,7 +690,7 @@ fn cmd_models(cfg: &Config, as_json: bool) {
     lines.push("\nComfyUI pipelines (local-ai up comfy)".into());
     for p in &pipes {
         let f = |k: &str| {
-            show(
+            text::spec(
                 p.get(k)
                     .unwrap_or_else(|| crash("KeyError", &text::quoted(k))),
             )
@@ -675,7 +706,10 @@ fn cmd_models(cfg: &Config, as_json: bool) {
                 "MISSING FILES"
             }
         ));
-        lines.push(format!("           {}", f("run")));
+        lines.push(format!(
+            "           {}",
+            show(p.get("run").unwrap_or_else(|| crash("KeyError", "'run'")))
+        ));
     }
     lines.push("\nComfyUI model files".into());
     for (d, items) in &files {
@@ -716,14 +750,14 @@ fn cmd_load(cfg: &Config, model: Option<&str>, force: bool) -> Res<()> {
     for other in &loaded {
         if other != &mv {
             unload_and_wait(cfg, other)?;
-            println!("llm: unloaded {}", show(other));
+            crate::say!("llm: unloaded {}", show(other));
         }
     }
     if was_up && !loaded.contains(&mv) {
         // after the unloads, so the RAM they held counts as available
         memory::guard(cfg, &format!("load {model}"), force, false, None);
     }
-    println!("llm: loading {model} ...");
+    crate::say!("llm: loading {model} ...");
     http::http_json(
         &format!("{}/models/load", cfg.llm_url()),
         Some(&json!({"model": model})),
@@ -734,7 +768,7 @@ fn cmd_load(cfg: &Config, model: Option<&str>, force: bool) -> Res<()> {
     while now() - t0 < 300.0 {
         st = status_of(cfg, &mv);
         if st.as_str() == Some("loaded") {
-            println!("llm: {model} loaded ({}s)", text::fmt_f(now() - t0, 0));
+            crate::say!("llm: {model} loaded ({}s)", text::fmt_f(now() - t0, 0));
             return Ok(());
         }
         if !(st.is_null() || matches!(st.as_str(), Some("loading" | "unloaded"))) {
@@ -753,7 +787,7 @@ fn cmd_load(cfg: &Config, model: Option<&str>, force: bool) -> Res<()> {
 
 fn cmd_unload(cfg: &Config, model: Option<&str>) -> Res<()> {
     if !healthy(cfg, "llm") {
-        println!("llm: router is down, nothing loaded");
+        crate::say!("llm: router is down, nothing loaded");
         return Ok(());
     }
     let targets = match model {
@@ -761,11 +795,11 @@ fn cmd_unload(cfg: &Config, model: Option<&str>) -> Res<()> {
         _ => loaded_llm(cfg),
     };
     if targets.is_empty() {
-        println!("llm: no model loaded");
+        crate::say!("llm: no model loaded");
     }
     for m in &targets {
         unload_and_wait(cfg, m)?;
-        println!("llm: unloaded {}", show(m));
+        crate::say!("llm: unloaded {}", show(m));
     }
     Ok(())
 }
@@ -941,7 +975,7 @@ fn cmd_logs(cfg: &Config, svc: Option<&str>, follow: bool) -> ! {
             "journalctl",
             "--user",
             "-u",
-            &cfg.svc(svc).unit,
+            cfg.svc(svc).unit_arg(),
             "-n",
             "100",
             "--no-pager",
@@ -1143,7 +1177,7 @@ fn internal(cfg: &Config, args: &[String]) -> i32 {
                                "MIN_AVAILABLE_GB": text::float_value(cfg.min_available_gb), "GIB": GIB as i64}),
         _ => die(&format!("unknown internal function '{name}'"), 2),
     };
-    println!("{}", text::dumps(&out));
+    crate::say!("{}", text::dumps(&out));
     0
 }
 
@@ -1165,7 +1199,7 @@ pub fn main(cfg: &Config, argv: &[String]) -> i32 {
         .filter(|a| !matches!(*a, "--json" | "-f" | "--follow" | "--force"))
         .collect();
     if args.is_empty() || matches!(args[0], "help" | "-h" | "--help") {
-        println!("{HELP}");
+        crate::say!("{HELP}");
         return 0;
     }
     let (cmd, arg) = (args[0], args.get(1).copied());

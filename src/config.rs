@@ -23,8 +23,11 @@ pub const LLM_PROCESS_NAMES: [&str; 5] = [
 #[derive(Clone, Debug)]
 pub struct Service {
     pub name: String,
-    /// Empty for Firecrawl (Docker Compose).
+    /// Empty for Firecrawl (Docker Compose) and for a falsy configured unit.
     pub unit: String,
+    /// Type name of a configured unit that is not a string (`5`, `false`): commands that pass it to systemctl
+    /// fail with a TypeError, as they always have.
+    pub unit_type_error: Option<&'static str>,
     pub port: String,
     pub health: String,
     pub desc: &'static str,
@@ -33,6 +36,17 @@ pub struct Service {
 impl Service {
     pub fn has_unit(&self) -> bool {
         !self.unit.is_empty()
+    }
+
+    /// The unit as a command argument.
+    pub fn unit_arg(&self) -> &str {
+        if let Some(t) = self.unit_type_error {
+            crash(
+                "TypeError",
+                &format!("expected str, bytes or os.PathLike object, not {t}"),
+            );
+        }
+        &self.unit
     }
 }
 
@@ -84,6 +98,18 @@ impl Config {
 }
 
 /// A falsy unit (empty string, false, 0) behaves like "no unit" everywhere a unit is checked.
+fn unit_type_error(v: &Value) -> Option<&'static str> {
+    match v {
+        Value::String(_) => None,
+        Value::Null => Some("NoneType"),
+        Value::Bool(_) => Some("bool"),
+        Value::Number(n) if n.is_f64() => Some("float"),
+        Value::Number(_) => Some("int"),
+        Value::Array(_) => Some("list"),
+        Value::Object(_) => Some("dict"),
+    }
+}
+
 fn unit_of(v: &Value) -> String {
     if text::truthy(v) {
         text::show(v)
@@ -92,15 +118,14 @@ fn unit_of(v: &Value) -> String {
     }
 }
 
+/// The home directory as a path (`~` expanded, trailing slash dropped).
 pub fn home() -> String {
-    std::env::home_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    paths::normalize(&paths::expanduser("~"))
 }
 
 pub fn config_path() -> PathBuf {
     match std::env::var_os("LOCAL_AI_CONFIG") {
-        Some(p) => paths::path_of(&p.to_string_lossy()),
+        Some(p) => PathBuf::from(paths::normalize(&p.to_string_lossy())),
         None => PathBuf::from(format!("{}/.config/local-ai/config.toml", home())),
     }
 }
@@ -226,7 +251,7 @@ pub fn load_from(path: &Path) -> Config {
             die(
                 &format!(
                     "{}: [llm] {key} = {} is not a systemd size (e.g. \"38G\", \"512M\", \"0\", \"infinity\")",
-                    path.display(),
+                    paths::normalize(&path.to_string_lossy()),
                     text::quoted(&v)
                 ),
                 2,
@@ -235,13 +260,13 @@ pub fn load_from(path: &Path) -> Config {
         mem.push(v);
     }
     let min_available_gb = match get(&llm, "min_available_gb") {
-        Value::Number(n) => n.as_f64().unwrap_or(0.0),
+        v if text::as_f64(&v).is_some() => text::as_f64(&v).unwrap_or(0.0),
         Value::Bool(b) => f64::from(u8::from(b)),
         Value::String(s) => text::parse_float(&s).unwrap_or_else(|| {
             die(
                 &format!(
                     "{}: [llm] min_available_gb must be a number of GiB (0 turns the check off)",
-                    path.display()
+                    paths::normalize(&path.to_string_lossy())
                 ),
                 2,
             )
@@ -249,7 +274,7 @@ pub fn load_from(path: &Path) -> Config {
         _ => die(
             &format!(
                 "{}: [llm] min_available_gb must be a number of GiB (0 turns the check off)",
-                path.display()
+                paths::normalize(&path.to_string_lossy())
             ),
             2,
         ),
@@ -266,6 +291,7 @@ pub fn load_from(path: &Path) -> Config {
         Service {
             name: "llm".into(),
             unit: unit_of(&get(&llm, "unit")),
+            unit_type_error: unit_type_error(&get(&llm, "unit")),
             port: text::show(&get(&llm, "port")),
             health: text::show(&get(&llm, "health")),
             desc: "llama.cpp router (llama-server --models-preset)",
@@ -273,6 +299,7 @@ pub fn load_from(path: &Path) -> Config {
         Service {
             name: "comfy".into(),
             unit: unit_of(&get(&comfy, "unit")),
+            unit_type_error: unit_type_error(&get(&comfy, "unit")),
             port: text::show(&get(&comfy, "port")),
             health: text::show(&get(&comfy, "health")),
             desc: "ComfyUI (image / video)",
@@ -282,6 +309,7 @@ pub fn load_from(path: &Path) -> Config {
         services.push(Service {
             name: "firecrawl".into(),
             unit: String::new(),
+            unit_type_error: None,
             port: text::show(&get(&fc, "port")),
             health: text::show(&get(&fc, "health")),
             desc: "Firecrawl self-hosted (Docker Compose)",
@@ -319,6 +347,6 @@ pub fn read_config_value(args: &[String]) -> i32 {
         None => None,
     };
     let s = v.map(|v| text::show(&v)).unwrap_or_else(|| default.clone());
-    println!("{}", paths::expanduser(&s));
+    crate::say!("{}", paths::expanduser(&s));
     0
 }

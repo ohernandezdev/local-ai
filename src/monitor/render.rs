@@ -129,6 +129,9 @@ pub fn frame_lines(
         add(&mut rows, "GPU".into(), Some("title"));
         if truthy(g) {
             let (used, total) = (num(&g["used"]), num(&g["total"]));
+            if total == 0.0 {
+                crate::crash("ZeroDivisionError", "division by zero");
+            }
             add(
                 &mut rows,
                 format!(

@@ -11,12 +11,14 @@ they are the expected ones (a Python traceback against the binary's one-line err
 """
 import argparse
 import difflib
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -169,6 +171,140 @@ def nvidia_dirs(tmp):
     return {"fake-gpu": f"{fake}:/usr/bin:/bin", "no-gpu": str(nobin)}
 
 
+FAKE_SERVER = r"""
+import json, sys, socketserver
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler
+port, routes_file = int(sys.argv[1]), sys.argv[2]
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def handle_any(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n:
+            self.rfile.read(n)
+        routes = json.load(open(routes_file))
+        r = (routes.get(self.command + " " + self.path) or routes.get(self.path) or routes.get(self.path.split("?")[0])
+             or {"status": 404, "body": "not found"})
+        if isinstance(r, list):          # a sequence: one entry per call, the last one repeats
+            cf = f"{routes_file}.{self.command}{self.path.replace('/', '_')}.n"
+            try: i = int(open(cf).read())
+            except OSError: i = 0
+            open(cf, "w").write(str(i + 1))
+            r = r[min(i, len(r) - 1)]
+        body = r.get("body", "")
+        body = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+        status = r.get("status", 200)   # standard reason phrases, as llama-server and ComfyUI send
+        head = f"HTTP/1.1 {status} {r.get('reason') or HTTPStatus(status).phrase}\r\n"
+        head += "".join(f"{k}: {v}\r\n" for k, v in r.get("headers", {}).items())
+        head += f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        self.wfile.write(head.encode() + body)
+        self.close_connection = True
+    do_GET = do_POST = handle_any
+class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+S(("127.0.0.1", port), H).serve_forever()
+"""
+
+LLM_PORT, COMFY_PORT = 19681, 19682
+
+
+def models(*pairs):
+    return {"body": {"data": [{"id": i, "status": {"value": v, "args": ["--models-preset", "x.ini"]}} for i, v in pairs]}}
+
+
+def scenarios(home):
+    """(name, llm routes, comfy routes, commands). Commands are argv lists, or shell lines run with bash where
+    "$LAI" is the CLI under test."""
+    slots = {"body": [{"is_processing": False, "id_task": 5.0, "n_ctx": 4096, "n_prompt_tokens": 100,
+                       "n_prompt_tokens_cache": 50, "n_prompt_tokens_processed": 50}]}
+    metrics = {"body": "# HELP x\nllamacpp:prompt_tokens_total 1234\nllamacpp:tokens_predicted_total 99\n"
+                       "llamacpp:n_decode_total 7\nllamacpp:requests_deferred nan\nllamacpp:bad x\n"}
+    chat = {"body": {"choices": [{"message": {"content": "hi"}}], "timings": {"predicted_n": 600,
+                                                                              "predicted_per_second": 91.2345}}}
+    stats = {"body": {"system": {"comfyui_version": "0.3.1"}, "devices": [{"name": "cuda:0 RTX", "vram_free": 12345678901}]}}
+    queue = {"body": {"queue_running": [[1]], "queue_pending": []}}
+    up = {"/health": {"body": {"status": "ok"}}, "/slots": slots, "/metrics": metrics, "POST /v1/chat/completions": chat}
+    comfy = {"/system_stats": stats, "/queue": queue}
+    loaded = models(("tiny", "loaded"), ("other", "unloaded"))
+    return [
+        ("services-up", {**up, "/models": {**loaded, "body": {"data": [
+            {"id": "tiny", "status": {"value": "loaded", "args": ["--model", f"{home}/m.gguf"]}},
+            {"id": "other", "status": {"value": "unloaded"}}]}}}, comfy,
+         [["status"], ["status", "--json"], ["models", "--json"], ["models"], ["test", "--json"], ["test"],
+          ["test", "llm"], ["monitor", "--json"], ["monitor", "--once"], ["load", "nope"]]),
+        ("comfy-queue-html", up | {"/models": loaded}, {**comfy, "/queue": {"body": "<html>busy</html>"}},
+         [["monitor", "--json"]]),
+        ("comfy-vram-null", up | {"/models": loaded}, {**comfy, "/system_stats": {"body": {"devices": [{"vram_free": None}]}}},
+         [["monitor", "--json"], ["test", "comfy", "--json"]]),
+        ("router-data-null", up | {"/models": {"body": {"data": None}}}, {}, [["monitor", "--json"], ["models", "--json"]]),
+        ("slots-not-dicts", up | {"/models": loaded, "/slots": {"body": ["x"]}}, {}, [["monitor", "--json"]]),
+        ("comfy-html-stats", {}, {"/system_stats": {"body": "<html>"}}, [["test", "comfy", "--json"], ["status"]]),
+        ("chat-redirect-307", up | {"/models": loaded, "POST /v1/chat/completions": {
+            "status": 307, "reason": "Temporary Redirect", "headers": {"Location": "/v1/other"}}}, {},
+         [["test", "llm", "--json"]]),
+        ("health-redirect-loop", {"/health": {"status": 302, "reason": "Found", "headers": {"Location": "/health"}}},
+         {"/system_stats": {"status": 301, "reason": "Moved Permanently", "headers": {"Location": "/s2"}},
+          "/s2": stats}, [["status", "--json"], ["test", "--json"]]),
+        ("http-500-on-load", up | {"/models": [loaded, loaded, models(("tiny", "unloaded"), ("other", "unloaded"))],
+                                   "POST /models/unload": {"body": {}},
+                                   "POST /models/load": {"status": 500, "reason": "Internal Server Error",
+                                                         "body": "boom"}},
+         {}, ["\"$LAI\" load other --force 2>&1 | cat"]),
+        ("load-flow", up | {"/models": [loaded, loaded, models(("tiny", "unloaded"), ("other", "unloaded")),
+                                        models(("tiny", "unloaded"), ("other", "loaded"))],
+                            "POST /models/unload": {"body": {}}, "POST /models/load": {"body": {"success": True}}},
+         {}, [["load", "other", "--force"]]),
+        ("unload-flow", up | {"/models": [loaded, loaded, models(("tiny", "unloaded"), ("other", "unloaded"))],
+                              "POST /models/unload": {"body": ""}}, {}, [["unload"]]),
+        ("broken-pipe", {}, {}, ["\"$LAI\" help | true; echo rc=${PIPESTATUS[0]}",
+                                 "\"$LAI\" status --json | true; echo rc=${PIPESTATUS[0]}"]),
+    ]
+
+
+def services_phase(tmp, py, rs, rec):
+    home = tmp / "svc-home"
+    home.mkdir()
+    (home / "m.gguf").write_bytes(b"\0" * 3_000_000)
+    (home / "models.ini").write_text("[tiny]\nmodel = /x\n[other]\nmodel = /y\n")
+    (tmp / "fake_server.py").write_text(FAKE_SERVER)
+    cfg = tmp / "svc.toml"
+    cfg.write_text(f'[llm]\nport = {LLM_PORT}\nunit = "local-ai-diff-llm.service"\nmodels_ini = "{home}/models.ini"\n'
+                   f'min_available_gb = 0\n[comfy]\nport = {COMFY_PORT}\nunit = "local-ai-diff-comfy.service"\n'
+                   f'models_dir = "{home}/comfy"\n')
+    fake_gpu = nvidia_dirs(tmp / "svc")["fake-gpu"]
+    procs = []
+    try:
+        for name, llm, comfy, cmds in scenarios(home):
+            for f in tmp.glob("routes-*"):
+                f.unlink()
+            for port, routes in ((LLM_PORT, llm), (COMFY_PORT, comfy)):
+                rf = tmp / f"routes-{port}.json"
+                rf.write_text(json.dumps(routes))
+                if not any(p.args[2] == str(port) for p in procs):
+                    procs.append(subprocess.Popen([sys.executable, str(tmp / "fake_server.py"), str(port), str(rf)]))
+            time.sleep(0.5)
+            env = {**os.environ, "LOCAL_AI_CONFIG": str(cfg), "HOME": str(home), "PATH": fake_gpu}
+            env.pop("LOCAL_AI_BIN", None)
+            env.pop("http_proxy", None)
+            for cmd in cmds:
+                out = []
+                for impl in (py, rs):
+                    for f in tmp.glob("routes-*.n"):
+                        f.unlink()
+                    if isinstance(cmd, str):
+                        lai = " ".join(f"'{x}'" for x in impl)
+                        out.append(run(["bash", "-c", cmd.replace('"$LAI"', lai)], env, tmp))
+                    else:
+                        out.append(run(impl + cmd, env, tmp))
+                rec(f"services/{name}: {cmd if isinstance(cmd, str) else 'local-ai ' + ' '.join(cmd)}", *out[0], *out[1])
+    finally:
+        for p in procs:
+            p.kill()
+            p.wait()
+
+
 def run(argv, env, cwd):
     try:
         r = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120, cwd=cwd)
@@ -201,8 +337,23 @@ def main():
                                                   capture_output=True, text=True).stdout)
         py = [sys.executable, str(pydir / "local-ai")]
         rs = [a.bin]
-        cases = ok = 0
+        counts = {"cases": 0, "ok": 0}
         stdout_fail, stderr_notes = [], []
+
+        def rec(label, pc, po, pe, rc, ro, re_):
+            counts["cases"] += 1
+            if pc != rc or mask(po) != mask(ro):
+                diff = "".join(difflib.unified_diff(mask(po).splitlines(True), mask(ro).splitlines(True),
+                                                    "python", "rust", n=1))
+                stdout_fail.append(f"{label}\n  exit python={pc} rust={rc}\n{diff}")
+                return
+            counts["ok"] += 1
+            if mask(pe) != mask(re_):
+                stderr_notes.append((stderr_expected(pe, re_), f"{label} (exit {pc})\n  python: {pe.strip()[-300:]!r}\n"
+                                                               f"  rust:   {re_.strip()!r}"))
+            if a.v:
+                print(f"ok   {label}  (exit {pc})")
+
         for cname, cenv in fixtures(tmp).items():
             for pname, path in nvidia_dirs(tmp / cname).items():
                 for cmd in COMMANDS if cname in ("basic", "firecrawl") or pname == "fake-gpu" else [[]]:
@@ -210,22 +361,9 @@ def main():
                         continue
                     env = {**os.environ, **cenv, "PATH": path}
                     env.pop("LOCAL_AI_BIN", None)
-                    pc, po, pe = run(py + cmd, env, tmp)
-                    rc, ro, re_ = run(rs + cmd, env, tmp)
-                    cases += 1
-                    label = f"{cname}/{pname}: local-ai {' '.join(cmd)}"
-                    if pc != rc or mask(po) != mask(ro):
-                        diff = "".join(difflib.unified_diff(mask(po).splitlines(True), mask(ro).splitlines(True),
-                                                            "python", "rust", n=1))
-                        stdout_fail.append(f"{label}\n  exit python={pc} rust={rc}\n{diff}")
-                        continue
-                    ok += 1
-                    if mask(pe) != mask(re_):
-                        expected = stderr_expected(pe, re_)
-                        stderr_notes.append((expected, f"{label} (exit {pc})\n  python: {pe.strip()[-300:]!r}\n"
-                                                       f"  rust:   {re_.strip()!r}"))
-                    if a.v:
-                        print(f"ok   {label}  (exit {pc})")
+                    rec(f"{cname}/{pname}: local-ai {' '.join(cmd)}", *run(py + cmd, env, tmp), *run(rs + cmd, env, tmp))
+        services_phase(tmp, py, rs, rec)
+        ok, cases = counts["ok"], counts["cases"]
         print(f"\n{ok}/{cases} cases: same exit code and stdout")
         for f in stdout_fail:
             print(f"\nSTDOUT/EXIT DIFF  {f}")

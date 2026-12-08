@@ -6,7 +6,6 @@ use crate::text;
 use serde_json::{Map, Value};
 use std::io::Read;
 use std::time::Duration;
-use ureq::ResponseExt;
 
 #[derive(Debug)]
 pub enum HttpErr {
@@ -40,6 +39,8 @@ fn agent(timeout: f64) -> ureq::Agent {
     let t = Some(Duration::from_secs_f64(timeout));
     ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
         .proxy(None)
         .timeout_connect(t)
         .timeout_per_read(t)
@@ -80,60 +81,229 @@ struct Resp {
     status: u16,
     reason: String,
     url: String,
-    body: Vec<u8>,
+    res: ureq::http::Response<ureq::Body>,
 }
 
+impl Resp {
+    fn body(self) -> Result<Vec<u8>, HttpErr> {
+        let mut buf = Vec::new();
+        self.res
+            .into_body()
+            .into_reader()
+            .read_to_end(&mut buf)
+            .map_err(|e| map_err(ureq::Error::Io(e)))?;
+        Ok(buf)
+    }
+}
+
+/// Control characters, spaces and non-ASCII text cannot go into a request line.
+fn check_url(url: &str) -> Result<(), HttpErr> {
+    if let Some(c) = url.chars().find(|c| (*c as u32) <= 0x20 || *c == '\x7f') {
+        return Err(HttpErr::Other(
+            "InvalidURL",
+            format!(
+                "URL can't contain control characters. {} (found at least {})",
+                text::quoted(url),
+                text::quoted(&c.to_string())
+            ),
+        ));
+    }
+    if let Some((pos, c)) = url.chars().enumerate().find(|(_, c)| !c.is_ascii()) {
+        return Err(HttpErr::Other(
+            "UnicodeEncodeError",
+            format!(
+                "'ascii' codec can't encode character '\\x{:02x}' in position {pos}: ordinal not in range(128)",
+                c as u32
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve a Location header against the URL that answered with it.
+fn join_url(base: &str, loc: &str) -> String {
+    let loc = loc.replace(' ', "%20");
+    if loc.contains("://") {
+        let (scheme, rest) = loc.split_once("://").unwrap();
+        return if rest.contains('/') {
+            loc.clone()
+        } else {
+            format!("{scheme}://{rest}/")
+        };
+    }
+    let (scheme, rest) = base.split_once("://").unwrap_or(("http", base));
+    let host = rest.split('/').next().unwrap_or("");
+    if let Some(r) = loc.strip_prefix("//") {
+        return format!("{scheme}://{r}");
+    }
+    if loc.starts_with('/') {
+        return format!("{scheme}://{host}{loc}");
+    }
+    let path = &rest[host.len()..];
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let dir = match path.rfind('/') {
+        Some(i) => &path[..=i],
+        None => "/",
+    };
+    format!("{scheme}://{host}{dir}{loc}")
+}
+
+const INFINITE_LOOP: &str = "The HTTP server returned a redirect error that would lead to an infinite loop.\nThe last 30x error message was:\n";
+
+/// One request with urllib's redirect rules: GET follows 301/302/303/307/308, POST follows 301/302/303 as a GET
+/// without body and stops at 307/308; a URL visited 4 times or 10 redirects end in an HTTPError with the 30x code.
+/// The response comes back unread: the caller reads the body only when it needs it.
 fn request(url: &str, body: Option<&Value>, timeout: f64) -> Result<Resp, HttpErr> {
     let agent = agent(timeout);
-    let res = match body {
-        Some(b) => agent
-            .post(url)
-            .header("Content-Type", "application/json")
-            .send(serde_json::to_vec(b).unwrap_or_default()),
-        None => agent
-            .get(url)
-            .header("Content-Type", "application/json")
-            .call(),
+    let mut url = url.to_string();
+    let mut body = body.cloned();
+    let mut visited: Vec<(String, u32)> = Vec::new();
+    loop {
+        check_url(&url)?;
+        let res = match &body {
+            Some(b) => agent
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .send(serde_json::to_vec(b).unwrap_or_default()),
+            None => agent
+                .get(&url)
+                .header("Content-Type", "application/json")
+                .call(),
+        };
+        let res = res.map_err(map_err)?;
+        let status = res.status();
+        let code = status.as_u16();
+        let reason = status.canonical_reason().unwrap_or("").to_string();
+        let redirect = matches!(code, 301 | 302 | 303 | 307 | 308);
+        let loc = res
+            .headers()
+            .get("location")
+            .or_else(|| res.headers().get("uri"));
+        if !redirect || loc.is_none() {
+            return Ok(Resp {
+                status: code,
+                reason,
+                url,
+                res,
+            });
+        }
+        let new = join_url(&url, &String::from_utf8_lossy(loc.unwrap().as_bytes()));
+        let scheme = new.split_once("://").map(|x| x.0).unwrap_or("");
+        let err = |res, reason: String, url: String| {
+            Ok(Resp {
+                status: code,
+                reason,
+                url,
+                res,
+            })
+        };
+        if !matches!(scheme, "http" | "https" | "ftp" | "") {
+            return err(
+                res,
+                format!("{reason} - Redirection to url '{new}' is not allowed"),
+                new,
+            );
+        }
+        if body.is_some() && matches!(code, 307 | 308) {
+            return err(res, reason, url);
+        }
+        let seen = visited
+            .iter()
+            .find(|(u, _)| *u == new)
+            .map(|x| x.1)
+            .unwrap_or(0);
+        if seen >= 4 || visited.len() >= 10 {
+            return err(res, format!("{INFINITE_LOOP}{reason}"), url);
+        }
+        match visited.iter_mut().find(|(u, _)| *u == new) {
+            Some(e) => e.1 += 1,
+            None => visited.push((new.clone(), 1)),
+        }
+        url = new;
+        body = None;
+    }
+}
+
+/// A JSON parse error worded as it always was: "Expecting value: line 1 column 1 (char 0)".
+fn json_error(text: &str, e: &serde_json::Error) -> String {
+    let msg = e.to_string();
+    let kind = msg.split(" at line ").next().unwrap_or(&msg);
+    let chars: Vec<char> = text.chars().collect();
+    let pos = if e.is_eof() {
+        chars.len()
+    } else {
+        let mut line_start = 0usize;
+        for _ in 1..e.line() {
+            match chars[line_start..].iter().position(|c| *c == '\n') {
+                Some(i) => line_start += i + 1,
+                None => break,
+            }
+        }
+        (line_start + e.column().saturating_sub(1)).min(chars.len())
     };
-    let res = res.map_err(map_err)?;
-    let status = res.status();
-    let reason = status.canonical_reason().unwrap_or("").to_string();
-    let final_url = res.get_uri().to_string();
-    let mut buf = Vec::new();
-    res.into_body()
-        .into_reader()
-        .read_to_end(&mut buf)
-        .map_err(|e| map_err(ureq::Error::Io(e)))?;
-    Ok(Resp {
-        status: status.as_u16(),
-        reason,
-        url: if final_url.is_empty() {
-            url.into()
-        } else {
-            final_url
-        },
-        body: buf,
-    })
+    let line = chars[..pos].iter().filter(|c| **c == '\n').count() + 1;
+    let col = pos
+        - chars[..pos]
+            .iter()
+            .rposition(|c| *c == '\n')
+            .map(|i| i + 1)
+            .unwrap_or(0)
+        + 1;
+    let what = match kind {
+        k if k.starts_with("expected value") || k.starts_with("EOF while parsing a value") => {
+            "Expecting value"
+        }
+        k if k.starts_with("trailing characters") => "Extra data",
+        k if k.starts_with("expected `,` or") => "Expecting ',' delimiter",
+        k if k.starts_with("key must be a string")
+            || k.starts_with("EOF while parsing an object") =>
+        {
+            "Expecting property name enclosed in double quotes"
+        }
+        k if k.starts_with("expected `:`") => "Expecting ':' delimiter",
+        k if k.starts_with("EOF while parsing a string") => "Unterminated string starting at",
+        k if k.starts_with("control character") => "Invalid control character at",
+        k => k,
+    };
+    format!("{what}: line {line} column {col} (char {pos})")
+}
+
+/// Bytes -> JSON value: a UTF-8 BOM is skipped; errors carry the JSONDecodeError/UnicodeDecodeError wording.
+fn parse_json(body: &[u8]) -> Result<Value, HttpErr> {
+    let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+    let text = std::str::from_utf8(body).map_err(|e| {
+        let at = e.valid_up_to();
+        HttpErr::Other(
+            "UnicodeDecodeError",
+            format!(
+                "'utf-8' codec can't decode byte 0x{:02x} in position {at}: invalid start byte",
+                body[at]
+            ),
+        )
+    })?;
+    serde_json::from_str(text).map_err(|e| HttpErr::Other("JSONDecodeError", json_error(text, &e)))
 }
 
 /// POST when there is a body, JSON in and out, `{}` for an empty body.
 pub fn http_json(url: &str, body: Option<&Value>, timeout: f64) -> Result<Value, HttpErr> {
     let r = request(url, body, timeout)?;
-    if !(200..300).contains(&r.status) {
+    let (status, reason, url) = (r.status, r.reason.clone(), r.url.clone());
+    let bytes = r.body()?;
+    if !(200..300).contains(&status) {
         return Err(HttpErr::Status {
-            code: r.status,
-            reason: r.reason,
-            url: r.url,
-            body: text::head(&String::from_utf8_lossy(&r.body), 300),
+            code: status,
+            reason,
+            url,
+            body: text::head(&String::from_utf8_lossy(&bytes), 300),
         });
     }
-    if r.body.is_empty() {
+    if bytes.is_empty() {
         return Ok(Value::Object(Map::new()));
     }
-    serde_json::from_slice(&r.body).map_err(|e| HttpErr::Other("JSONDecodeError", e.to_string()))
+    parse_json(&bytes)
 }
 
-/// The service answers on its health path with a status below 500.
+/// The service answers on its health path with a status below 500 (the body is not read).
 pub fn healthy(port: &str, health: &str) -> bool {
     match request(&format!("http://127.0.0.1:{port}{health}"), None, 2.0) {
         Ok(r) => r.status < 500,
@@ -147,8 +317,51 @@ pub fn get(url: &str, timeout: f64) -> Option<Value> {
     if !(200..300).contains(&r.status) {
         return None;
     }
-    match serde_json::from_slice(&r.body) {
+    let bytes = r.body().ok()?;
+    match parse_json(&bytes) {
         Ok(v) => Some(v),
-        Err(_) => Some(Value::String(String::from_utf8_lossy(&r.body).into_owned())),
+        Err(_) => Some(Value::String(String::from_utf8_lossy(&bytes).into_owned())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_errors_keep_their_wording() {
+        let err = |s: &str| match parse_json(s.as_bytes()) {
+            Err(HttpErr::Other(c, m)) => format!("{c}: {m}"),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(
+            err("<html>"),
+            "JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
+        );
+        assert_eq!(
+            err("  "),
+            "JSONDecodeError: Expecting value: line 1 column 3 (char 2)"
+        );
+        assert_eq!(
+            err("{} x"),
+            "JSONDecodeError: Extra data: line 1 column 4 (char 3)"
+        );
+        assert!(parse_json(b"\xef\xbb\xbf{\"a\": 1}").is_ok());
+    }
+
+    #[test]
+    fn redirect_targets() {
+        assert_eq!(
+            join_url("http://127.0.0.1:1/a/b", "/x"),
+            "http://127.0.0.1:1/x"
+        );
+        assert_eq!(
+            join_url("http://127.0.0.1:1/a/b", "c"),
+            "http://127.0.0.1:1/a/c"
+        );
+        assert_eq!(
+            join_url("http://127.0.0.1:1/a", "http://h:2"),
+            "http://h:2/"
+        );
     }
 }

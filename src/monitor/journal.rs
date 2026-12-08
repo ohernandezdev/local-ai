@@ -63,6 +63,8 @@ pub struct Journal {
     pub events: VecDeque<Value>,
     /// Journal history replayed; only new lines become events.
     pub backlog_done: bool,
+    /// A line with a malformed number stopped the reader for good (as it always has): nothing is read after it.
+    pub dead: bool,
 }
 
 fn push_bounded<T>(q: &mut VecDeque<T>, v: T, max: usize) {
@@ -72,12 +74,27 @@ fn push_bounded<T>(q: &mut VecDeque<T>, v: T, max: usize) {
     q.push_back(v);
 }
 
-fn f(s: &str) -> Option<f64> {
-    s.parse().ok()
+/// The numbers in a matched line; the first one that does not parse is reported and ends the reader.
+fn f(s: &str, bad: &mut Option<String>) -> Option<f64> {
+    let v = s.parse().ok();
+    if v.is_none() && bad.is_none() {
+        *bad = Some(format!(
+            "could not convert string to float: {}",
+            text::quoted(s)
+        ));
+    }
+    v
 }
 
-fn i(s: &str) -> Option<i64> {
-    s.parse().ok()
+fn i(s: &str, bad: &mut Option<String>) -> Option<i64> {
+    let v = s.parse().ok();
+    if v.is_none() && bad.is_none() {
+        *bad = Some(format!(
+            "invalid literal for int() with base 10: {}",
+            text::quoted(s)
+        ));
+    }
+    v
 }
 
 impl Journal {
@@ -90,6 +107,18 @@ impl Journal {
     }
 
     pub fn feed(&mut self, raw: &str) {
+        if self.dead {
+            return;
+        }
+        let mut bad = None;
+        self.feed_line(raw, &mut bad);
+        if let Some(msg) = bad {
+            self.dead = true;
+            eprintln!("Exception in thread Thread-1:\nValueError: {msg}");
+        }
+    }
+
+    fn feed_line(&mut self, raw: &str, bad: &mut Option<String>) {
         let (when, line) = match RE.prefix.captures(raw) {
             Some(m) => (m[1].to_string(), raw[m.get(0).unwrap().end()..].to_string()),
             None => (system::local_hms(), raw.to_string()),
@@ -97,22 +126,22 @@ impl Journal {
         push_bounded(&mut self.lines, line.clone(), 400);
         let line = line.as_str();
         if let Some(m) = RE.moecache.captures(line) {
-            self.moe_cache_mib = i(&m[1]);
+            self.moe_cache_mib = i(&m[1], bad);
             return;
         }
         if let Some(m) = RE.select.captures(line) {
-            self.pending_sim = f(&m[1]);
+            self.pending_sim = f(&m[1], bad);
             return;
         }
         if let Some(m) = RE.launch.captures(line) {
-            if let (Some(sim), Some(t)) = (self.pending_sim, i(&m[1])) {
+            if let (Some(sim), Some(t)) = (self.pending_sim, i(&m[1], bad)) {
                 self.partial(t).insert("sim".into(), text::float_value(sim));
             }
             self.pending_sim = None;
             return;
         }
         if let Some(m) = RE.progress.captures(line) {
-            if let (Some(t), Some(p), Some(pp)) = (i(&m[1]), f(&m[3]), f(&m[5])) {
+            if let (Some(t), Some(p), Some(pp)) = (i(&m[1], bad), f(&m[3], bad), f(&m[5], bad)) {
                 self.live = obj(
                     json!({"task": t, "phase": "prompt", "progress": text::float_value(p),
                                        "pp": text::float_value(pp), "t": text::float_value(system::now())}),
@@ -121,7 +150,7 @@ impl Journal {
             return;
         }
         if let Some(m) = RE.gen_.captures(line) {
-            if let (Some(t), Some(n), Some(tg)) = (i(&m[1]), i(&m[2]), f(&m[3])) {
+            if let (Some(t), Some(n), Some(tg)) = (i(&m[1], bad), i(&m[2], bad), f(&m[3], bad)) {
                 self.live = obj(
                     json!({"task": t, "phase": "gen", "n_gen": n, "tg": text::float_value(tg),
                                        "t": text::float_value(system::now())}),
@@ -130,7 +159,7 @@ impl Journal {
             return;
         }
         if let Some(m) = RE.final_pp.captures(line) {
-            if let (Some(t), Some(n), Some(pp)) = (i(&m[1]), i(&m[3]), f(&m[4])) {
+            if let (Some(t), Some(n), Some(pp)) = (i(&m[1], bad), i(&m[3], bad), f(&m[4], bad)) {
                 let p = self.partial(t);
                 p.insert("pp_tokens".into(), json!(n));
                 p.insert("pp".into(), text::float_value(pp));
@@ -138,7 +167,7 @@ impl Journal {
             return;
         }
         if let Some(m) = RE.final_tg.captures(line) {
-            if let (Some(t), Some(n), Some(tg)) = (i(&m[1]), i(&m[3]), f(&m[4])) {
+            if let (Some(t), Some(n), Some(tg)) = (i(&m[1], bad), i(&m[3], bad), f(&m[4], bad)) {
                 let p = self.partial(t);
                 p.insert("gen".into(), json!(n));
                 p.insert("tg".into(), text::float_value(tg));
@@ -146,7 +175,7 @@ impl Journal {
             return;
         }
         if let Some(m) = RE.total.captures(line) {
-            let (Some(t), Some(ms)) = (i(&m[1]), f(&m[2])) else {
+            let (Some(t), Some(ms)) = (i(&m[1], bad), f(&m[2], bad)) else {
                 return;
             };
             let mut req = self.partial.remove(&t).unwrap_or_default();
@@ -179,7 +208,7 @@ impl Journal {
             return;
         }
         if let Some(m) = RE.comfy_done.captures(line) {
-            let Some(secs) = f(&m[1]) else { return };
+            let Some(secs) = f(&m[1], bad) else { return };
             self.comfy_last = Some(secs);
             if self.backlog_done {
                 push_bounded(
@@ -285,6 +314,16 @@ mod tests {
         j.feed("2026-11-28T17:26:08+01:00 host comfyui[2]: [INFO] Prompt executed in 8.21 seconds");
         assert_eq!(j.moe_cache_mib, Some(7759));
         assert!((j.comfy_last.unwrap() - 8.21).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_malformed_number_stops_the_reader() {
+        let mut j = Journal::new();
+        j.feed("2026-11-28T17:26:08+01:00 host comfyui[2]: Prompt executed in 1.2.3 seconds");
+        j.feed("2026-11-28T17:26:09+01:00 host comfyui[2]: Prompt executed in 8.21 seconds");
+        assert!(j.dead);
+        assert_eq!(j.comfy_last, None);
+        assert_eq!(j.lines.len(), 1);
     }
 
     #[test]

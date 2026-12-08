@@ -10,6 +10,41 @@ pub fn basename(s: &str) -> String {
         .to_string()
 }
 
+/// The text of a path the way the CLI has always shown it: repeated and trailing slashes and "." components
+/// dropped, "" -> "." (a leading "//" is kept, POSIX gives it a meaning of its own).
+pub fn normalize(s: &str) -> String {
+    if s.is_empty() {
+        return ".".into();
+    }
+    let root = if s.starts_with("//") && !s.starts_with("///") {
+        "//"
+    } else if s.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    let parts: Vec<&str> = s
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    let joined = format!("{root}{}", parts.join("/"));
+    if joined.is_empty() {
+        ".".into()
+    } else {
+        joined
+    }
+}
+
+/// The file suffix the CLI filters model files by: leading dots are not a suffix ("..pt" has none),
+/// "a." has ".".
+pub fn suffix(name: &str) -> &str {
+    let n = name.trim_start_matches('.');
+    match n.rfind('.') {
+        Some(i) => &n[i..],
+        None => "",
+    }
+}
+
 /// A path from config text: an empty string is the current directory.
 pub fn path_of(s: &str) -> PathBuf {
     if s.is_empty() {
@@ -102,5 +137,18 @@ mod tests {
         assert_eq!(basename("dir/"), "dir");
         assert_eq!(basename("a/./"), "a");
         assert_eq!(expanduser("/abs/~x"), "/abs/~x");
+        assert_eq!(normalize("./fx//bad.toml/"), "fx/bad.toml");
+        assert_eq!(normalize("/a/./b"), "/a/b");
+        assert_eq!(normalize(""), ".");
+        for (n, want) in [
+            ("..pt", ""),
+            ("...gguf", ""),
+            ("a..pt", ".pt"),
+            ("a.", "."),
+            (".pt", ""),
+            ("x.pt.", "."),
+        ] {
+            assert_eq!(suffix(n), want, "{n}");
+        }
     }
 }
