@@ -1,0 +1,7 @@
+# Rendered by install.sh from [llm] memory_max / memory_swap_max in config.toml. Do not edit: change the config
+# and re-run install.sh. The LLM service and every process it starts (llama-server, Strata, ...) share this cgroup:
+# past the cap the kernel kills a process in it, never the desktop or the terminals. Rollback: README "Memory guard".
+[Service]
+MemoryMax=@MEMORY_MAX@
+MemorySwapMax=@MEMORY_SWAP_MAX@
+OOMScoreAdjust=800

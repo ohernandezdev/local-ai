@@ -2,7 +2,8 @@
 
 Stdlib only (curses). Called by `local-ai monitor`; reads the service map from the CLI config.
 Data: nvidia-smi, llama.cpp router (/models, /slots, /metrics), ComfyUI (/queue, /system_stats),
-systemd journal of local-ai-llm / local-ai-comfy (timings, progress, load events).
+systemd journal of local-ai-llm / local-ai-comfy (timings, progress, load events), systemd's view of the LLM
+cgroup's RAM and cap (and of `local-ai run` scopes), /proc/meminfo.
 """
 import collections
 import curses
@@ -18,6 +19,8 @@ LLM = "http://127.0.0.1:8080"
 COMFY = "http://127.0.0.1:8188"
 UNITS = {"llm": "local-ai-llm.service", "comfy": "local-ai-comfy.service"}
 PORTS = {"llm": 8080, "comfy": 8188}
+GIB = 1024 ** 3
+RUN_PREFIX = "local-ai-run-"     # transient scopes made by `local-ai run`
 
 
 def get(url, timeout=1.5):
@@ -161,6 +164,61 @@ def unit_state(unit):
     return state, up_s
 
 
+def unit_memory(unit):
+    """RAM of a systemd user unit's cgroup and its cap (bytes; None = not set / infinity). While the unit runs, the
+    numbers come from the kernel's cgroup files (the cap in force); otherwise from the unit's configured properties."""
+    out = subprocess.run(["systemctl", "--user", "show", unit, "-p", "ActiveState", "-p", "ControlGroup",
+                          "-p", "MemoryCurrent", "-p", "MemoryMax", "-p", "MemorySwapCurrent", "-p", "MemorySwapMax",
+                          "-p", "Description"], capture_output=True, text=True).stdout
+    vals = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+    cg = vals.get("ControlGroup")
+    files = {"MemoryCurrent": "memory.current", "MemoryMax": "memory.max", "MemorySwapCurrent": "memory.swap.current",
+             "MemorySwapMax": "memory.swap.max"}
+    if vals.get("ActiveState") == "active" and cg:
+        for key, name in files.items():
+            try:
+                with open(f"/sys/fs/cgroup{cg}/{name}") as f:
+                    vals[key] = f.read().strip()
+            except OSError:
+                pass
+
+    def num(key):
+        v = vals.get(key, "")
+        return int(v) if v.isdigit() and int(v) < 2 ** 63 else None
+    return {"unit": unit, "active": vals.get("ActiveState") == "active", "current_bytes": num("MemoryCurrent"),
+            "max_bytes": num("MemoryMax"), "swap_current_bytes": num("MemorySwapCurrent"),
+            "swap_max_bytes": num("MemorySwapMax"), "description": vals.get("Description", "")}
+
+
+def run_scopes():
+    """Active `local-ai run` scopes with their RAM and cap."""
+    out = subprocess.run(["systemctl", "--user", "list-units", "--type=scope", "--state=active", "--plain",
+                          "--no-legend", f"{RUN_PREFIX}*"], capture_output=True, text=True).stdout
+    return [unit_memory(line.split()[0]) for line in out.splitlines() if line.strip()]
+
+
+def system_memory():
+    vals = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, _, v = line.partition(":")
+            vals[k] = int(v.split()[0]) * 1024
+    return {"available_bytes": vals.get("MemAvailable", 0), "total_bytes": vals.get("MemTotal", 0)}
+
+
+def fmt_mem(m, width=16):
+    """One line: a cgroup's RAM against its cap."""
+    g = lambda n: f"{n / GIB:.1f}"
+    cur, cap, scur, scap = m["current_bytes"], m["max_bytes"], m["swap_current_bytes"], m["swap_max_bytes"]
+    swap = f" · swap {g(scur or 0)}/{g(scap)} GiB" if scap is not None and m["active"] else \
+        f" · swap cap {g(scap)} GiB" if scap is not None else ""
+    if m["active"] and cur is not None:
+        if cap is None:
+            return f"RAM {g(cur)} GiB, NO CAP (run install.sh)"
+        return f"RAM [{bar(cur / cap, width)}] {g(cur)}/{g(cap)} GiB cap{swap}"
+    return f"RAM cap {g(cap)} GiB{swap}" if cap is not None else "no RAM cap (run install.sh)"
+
+
 def gpu():
     try:
         q = subprocess.run(["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,"
@@ -189,7 +247,8 @@ def metrics(model):
 
 
 def snapshot(journal):
-    s = {"time": time.strftime("%H:%M:%S"), "services": {}, "gpu": gpu(), "llm": None, "comfy": None}
+    s = {"time": time.strftime("%H:%M:%S"), "services": {}, "gpu": gpu(), "llm": None, "comfy": None,
+         "memory": {"llm": unit_memory(UNITS["llm"]), "runs": run_scopes(), **system_memory()}}
     for svc in ("llm", "comfy"):
         state, up_s = unit_state(UNITS[svc])
         healthy = get(f"http://127.0.0.1:{PORTS[svc]}/{'health' if svc == 'llm' else 'system_stats'}") is not None
@@ -271,6 +330,18 @@ def frame_lines(s, width, height, big_log):
         else:
             add("  nvidia-smi not available", "bad")
         add("")
+        mem = s.get("memory")
+        if mem:
+            add("MEMORY", "title")
+            lm = mem["llm"]
+            near = lm["active"] and lm["max_bytes"] and (lm["current_bytes"] or 0) >= 0.9 * lm["max_bytes"]
+            add(f"  llm cgroup   {fmt_mem(lm, 18)}", "bad" if near or (lm["active"] and lm["max_bytes"] is None) else None)
+            for r in mem["runs"]:
+                add(f"  run scope    {fmt_mem(r, 18)}  {r['unit']}: {r['description'][len('local-ai run: '):][:60]}", "warn")
+            avail = mem["available_bytes"]
+            add(f"  system       {avail / GIB:.1f} of {mem['total_bytes'] / GIB:.1f} GiB available",
+                "bad" if avail < 8 * GIB else None)
+            add("")
         if s["llm"]:
             add("LLM NOW", "title")
             sl, live = s["llm"]["slot"], s["live"]
@@ -395,6 +466,8 @@ def watch(journal, heartbeat=10.0):
             g = s["gpu"] or {}
             sl = (s["llm"] or {}).get("slot") or {}
             out({"event": "heartbeat", "time": s["time"], "gpu_util": g.get("util"), "vram_used_mib": g.get("used"),
+                 "llm_ram_bytes": s["memory"]["llm"]["current_bytes"], "llm_ram_max_bytes": s["memory"]["llm"]["max_bytes"],
+                 "mem_available_bytes": s["memory"]["available_bytes"], "runs": len(s["memory"]["runs"]),
                  "llm_processing": sl.get("is_processing"), "live": s["live"] or None})
             last_beat = time.time()
         time.sleep(1)

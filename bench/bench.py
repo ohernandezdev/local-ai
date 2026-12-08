@@ -7,11 +7,15 @@ Starts llama-server with a given binary/model/flags, then measures:
   needle: ~200k-token prompt with one hidden fact; checks the answer (long-context correctness)
 Prints one JSON line per run. Exits non-zero if the server fails to load.
 
-usage: bench.py --bin DIR --model GGUF --label NAME [--tests short,deep,needle] -- <extra llama-server args>
+usage: bench.py --bin DIR --model GGUF --label NAME [--tests short,deep,needle] [--force] -- <extra llama-server args>
+
+llama-server runs through `local-ai run` (the repo's CLI): its own systemd scope under the LLM RAM cap, refused while
+another LLM runs or RAM is short (--force overrides the refusal, not the cap).
 """
 import argparse, json, os, signal, subprocess, sys, time, urllib.request
 
 PORT = 8099
+LOCAL_AI = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "local-ai")
 
 
 def post(body, timeout=1800):
@@ -37,6 +41,7 @@ def main():
     ap.add_argument("--label", required=True)
     ap.add_argument("--libs", default="")
     ap.add_argument("--tests", default="short,deep,needle")
+    ap.add_argument("--force", action="store_true", help="start even if local-ai run's guard refuses")
     ap.add_argument("extra", nargs=argparse.REMAINDER)
     a = ap.parse_args()
     extra = [x for x in a.extra if x != "--"]
@@ -54,12 +59,13 @@ def main():
         pass
     cmd = [f"{a.bin}/llama-server", "-m", a.model, "--host", "127.0.0.1", "--port", str(PORT),
            "--jinja", "-np", "1", "--temp", "1.0", "--top-p", "1.0", "--top-k", "0", "--min-p", "0.0"] + extra
+    cmd = [sys.executable, LOCAL_AI, "run"] + (["--force"] if a.force else []) + ["--"] + cmd
     p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
     res = {"label": a.label, "args": " ".join(extra)}
     try:
         for _ in range(240):
             if p.poll() is not None:
-                res["error"] = "load failed"
+                res["error"] = "refused by local-ai run (see the log)" if p.returncode == 3 else "load failed"
                 print(json.dumps(res)); sys.exit(1)
             try:
                 if json.load(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=2)).get("status") == "ok":

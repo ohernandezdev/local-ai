@@ -13,6 +13,8 @@ python3 bench/bench.py --bin ~/llama.cpp --model model.gguf --label my-run --tes
   -c 262144 -fa on -ctk q8_0 -ctv q8_0 --load-mode none --moe-cache-mib auto
 ```
 
+`llama-server` runs through `local-ai run`: its own systemd scope under the LLM RAM cap ([llm] memory_max), and it
+refuses to start while another LLM runs or RAM is short (`--force` overrides the refusal, never the cap).
 `--libs DIR` adds a directory to `LD_LIBRARY_PATH` (a CUDA runtime, for example). One JSON line per run on stdout,
 server log in `bench/logs/<label>.log`. Prompt caching is disabled per request so tests don't reuse each other.
 Run-to-run noise on our box was 1-3%: repeat each config 3+ times and compare medians, change one flag at a time,
