@@ -1,0 +1,25 @@
+case: services/services-up: local-ai models --json
+exit: 0
+--- stdout
+{
+  "llm": [
+    {
+      "id": "tiny",
+      "status": "loaded",
+      "file": "<TMP>/svc-home/m.gguf",
+      "size_gb": 0.0
+    },
+    {
+      "id": "other",
+      "status": "unloaded",
+      "file": null,
+      "size_gb": null
+    }
+  ],
+  "comfy_pipelines": [],
+  "comfy_files": {}
+}
+--- requests
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+--- stderr

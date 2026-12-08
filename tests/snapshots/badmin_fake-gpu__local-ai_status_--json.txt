@@ -1,0 +1,5 @@
+case: badmin/fake-gpu: local-ai status --json
+exit: 2
+--- stdout
+--- stderr
+local-ai: <TMP>/badmin.toml: [llm] min_available_gb must be a number of GiB (0 turns the check off)

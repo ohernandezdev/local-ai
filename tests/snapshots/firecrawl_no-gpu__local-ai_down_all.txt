@@ -1,0 +1,9 @@
+case: firecrawl/no-gpu: local-ai down all
+exit: 0
+--- stdout
+llm: was not running
+comfy: was not running
+firecrawl: stop failed
+no configuration file provided: not found
+
+--- stderr

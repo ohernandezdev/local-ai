@@ -1,0 +1,52 @@
+case: basic/no-gpu: local-ai -h
+exit: 0
+--- stdout
+local-ai — start, stop and inspect local AI services that share one GPU
+
+USAGE
+  local-ai <command> [service] [--json] [--force]
+
+SERVICES
+  llm        llama.cpp router (llama-server --models-preset), OpenAI + Anthropic compatible API
+  comfy      ComfyUI (image / video pipelines)
+  firecrawl  self-hosted Firecrawl (Docker Compose), only when enabled in the config
+  gpu        = llm + comfy          all = every configured service
+  llm and comfy share the GPU: starting one stops the other (systemd Conflicts=).
+
+COMMANDS
+  up [svc]          start a service and wait until it answers (default: llm)
+  down [svc]        stop services (default: gpu = llm + comfy)
+  restart [svc]     stop + start (default: llm)
+                    up/down/restart also stop a llama-server or ComfyUI started by hand on the service port.
+                    Any other program on that port is left alone and the command fails; --force stops it too.
+  status            what is running, URLs, loaded LLM model, VRAM          (--json)
+  models            LLM models + ComfyUI pipelines and model files          (--json)
+  load <model>      load an LLM model now; unloads the other
+  unload [model]    unload the loaded LLM model (frees VRAM, router stays up)
+  test [svc]        end-to-end check: LLM answer + tok/s, ComfyUI stats    (--json; default: running ones)
+  gpu               GPU usage: VRAM, temperature, power, processes          (--json)
+  run [--force] [--] <cmd...>
+                    run a model by hand (a bench, strata, llama-server) inside its own systemd scope with the
+                    same RAM cap as the service: past memory_max only that command is killed, never the desktop
+  logs <svc> [-f]   service logs (systemd journal / docker compose)
+  monitor           live dashboard: services, GPU, LLM prompt/cache/tok/s per request, ComfyUI queue, logs
+                    (alias: top; --once one frame, --json one snapshot, --watch NDJSON event stream for agents,
+                    --interval N seconds; q quits)
+  help              this text
+
+MEMORY GUARD
+  One LLM at a time, and never one that can take the desktop down:
+  - the service runs under [llm] memory_max / memory_swap_max (systemd drop-in rendered by install.sh), and
+    `local-ai run` puts a manual command under the same caps; the kernel kills only that cgroup past the cap.
+  - `up llm`, `load` and `run` refuse to start a model while another LLM process (llama-server, strata,
+    strata-host) runs outside the service, or while MemAvailable is below min_available_gb. The refusal names
+    the process and how to stop it. --force starts anyway with a warning; the cap still applies.
+
+CONFIG
+  $LOCAL_AI_CONFIG or ~/.config/local-ai/config.toml  (see config.example.toml)
+
+EXIT CODES
+  0 ok · 1 failure (service did not start, test failed) · 2 bad usage · 3 refused by the memory guard
+  run: the command's own exit code (128+N when killed by signal N; 137 after an OOM kill)
+
+--- stderr

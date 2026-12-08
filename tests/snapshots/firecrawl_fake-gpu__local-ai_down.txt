@@ -1,0 +1,6 @@
+case: firecrawl/fake-gpu: local-ai down
+exit: 0
+--- stdout
+llm: was not running
+comfy: was not running
+--- stderr

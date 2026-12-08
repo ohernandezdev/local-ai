@@ -1,0 +1,14 @@
+case: services/unload-flow: local-ai unload
+exit: 0
+--- stdout
+llm: unloaded tiny
+--- requests
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+19681 POST /models/unload Connection: close Content-Type: application/json body: true
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+--- stderr

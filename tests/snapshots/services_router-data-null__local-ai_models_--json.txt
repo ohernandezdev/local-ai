@@ -1,0 +1,25 @@
+case: services/router-data-null: local-ai models --json
+exit: 0
+--- stdout
+{
+  "llm": [
+    {
+      "id": "tiny",
+      "status": "router down",
+      "file": "/x",
+      "size_gb": null
+    },
+    {
+      "id": "other",
+      "status": "router down",
+      "file": "/y",
+      "size_gb": null
+    }
+  ],
+  "comfy_pipelines": [],
+  "comfy_files": {}
+}
+--- requests
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+--- stderr

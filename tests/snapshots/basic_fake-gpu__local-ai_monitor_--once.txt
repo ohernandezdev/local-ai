@@ -1,0 +1,18 @@
+case: basic/fake-gpu: local-ai monitor --once
+exit: 0
+--- stdout
+ local-ai monitor   <T>   q quit · l logs
+
+SERVICES
+  ○ llm        down               :18999
+  ○ comfy      down               :18998
+
+GPU
+  RTX 5080  util  18%  VRAM [████░░░░░░░░░░░░░░] 3.6/15.9 GB  34°C  45 W  core 2700 MHz  memory 15001 MHz
+
+MEMORY
+  llm cgroup   no RAM cap (run install.sh)
+  system <G> of <G> GiB available
+
+LOG
+--- stderr

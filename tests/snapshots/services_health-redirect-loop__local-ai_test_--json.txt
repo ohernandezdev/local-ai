@@ -1,0 +1,48 @@
+case: services/health-redirect-loop: local-ai test --json
+exit: 1
+--- stdout
+{
+  "ok": false,
+  "results": {
+    "llm": {
+      "ok": false,
+      "error": "HTTPError: HTTP Error 404: Not Found"
+    },
+    "comfy": {
+      "ok": true,
+      "version": "0.3.1",
+      "device": "cuda:0 RTX"
+    }
+  }
+}
+--- requests
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+19681 POST /v1/chat/completions Connection: close Content-Type: application/json body: true
+19682 GET /system_stats Connection: close Content-Type: None body: false
+19682 GET /s2 Connection: close Content-Type: None body: false
+19682 GET /system_stats Connection: close Content-Type: None body: false
+19682 GET /s2 Connection: close Content-Type: None body: false
+19682 GET /system_stats Connection: close Content-Type: application/json body: false
+19682 GET /s2 Connection: close Content-Type: None body: false
+--- stderr

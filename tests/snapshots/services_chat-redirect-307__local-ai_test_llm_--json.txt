@@ -1,0 +1,18 @@
+case: services/chat-redirect-307: local-ai test llm --json
+exit: 1
+--- stdout
+{
+  "ok": false,
+  "results": {
+    "llm": {
+      "ok": false,
+      "error": "HTTPError: HTTP Error 307: Temporary Redirect"
+    }
+  }
+}
+--- requests
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+19681 POST /v1/chat/completions Connection: close Content-Type: application/json body: true
+--- stderr

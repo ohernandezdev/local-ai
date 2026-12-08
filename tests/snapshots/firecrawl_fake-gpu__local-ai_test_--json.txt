@@ -1,0 +1,5 @@
+case: firecrawl/fake-gpu: local-ai test --json
+exit: 1
+--- stdout
+--- stderr
+local-ai: nothing is running; start something with: local-ai up [llm|comfy|firecrawl]

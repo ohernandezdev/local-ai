@@ -1,0 +1,13 @@
+case: firecrawl/fake-gpu: local-ai test llm --json
+exit: 1
+--- stdout
+{
+  "ok": false,
+  "results": {
+    "llm": {
+      "ok": false,
+      "error": "not running"
+    }
+  }
+}
+--- stderr

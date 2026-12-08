@@ -1,0 +1,5 @@
+case: firecrawl/fake-gpu: local-ai run --nope true
+exit: 2
+--- stdout
+--- stderr
+local-ai: run: unknown option '--nope'; put the command after --

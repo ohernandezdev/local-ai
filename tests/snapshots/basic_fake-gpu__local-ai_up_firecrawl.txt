@@ -1,0 +1,5 @@
+case: basic/fake-gpu: local-ai up firecrawl
+exit: 2
+--- stdout
+--- stderr
+local-ai: unknown service 'firecrawl'. Use one of: llm, comfy, gpu, all

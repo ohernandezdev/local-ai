@@ -1,0 +1,24 @@
+case: firecrawl/fake-gpu: local-ai gpu --json
+exit: 0
+--- stdout
+{
+  "name": "NVIDIA GeForce RTX 5080",
+  "vram_used_mib": 3636,
+  "vram_total_mib": 16303,
+  "temp_c": 34,
+  "power_w": 44.98,
+  "util_pct": 18,
+  "processes": [
+    {
+      "pid": 543267,
+      "process": "strata",
+      "vram_mib": 2868
+    },
+    {
+      "pid": 1987530,
+      "process": "gnome-text-editor",
+      "vram_mib": 16
+    }
+  ]
+}
+--- stderr

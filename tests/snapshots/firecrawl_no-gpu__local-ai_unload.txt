@@ -1,0 +1,5 @@
+case: firecrawl/no-gpu: local-ai unload
+exit: 0
+--- stdout
+llm: router is down, nothing loaded
+--- stderr

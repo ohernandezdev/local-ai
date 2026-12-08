@@ -1,0 +1,9 @@
+case: basic/no-gpu: local-ai status
+exit: 0
+--- stdout
+○ llm        down  http://127.0.0.1:18999
+                   no RAM cap (run install.sh)  (config says 38G + swap 2G: re-run install.sh)
+○ comfy      down  http://127.0.0.1:18998
+
+RAM <G> GiB available of <G> GiB (a model needs 40 GiB to start)
+--- stderr

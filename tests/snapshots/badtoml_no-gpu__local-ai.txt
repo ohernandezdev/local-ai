@@ -1,0 +1,5 @@
+case: badtoml/no-gpu: local-ai 
+exit: 1
+--- stdout
+--- stderr
+tomllib.TOMLDecodeError: unclosed table, expected `]`

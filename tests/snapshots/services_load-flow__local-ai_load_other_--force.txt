@@ -1,0 +1,23 @@
+case: services/load-flow: local-ai load other --force
+exit: 0
+--- stdout
+llm: unloaded tiny
+llm: loading other ...
+llm: other loaded (0s)
+--- requests
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+19681 POST /models/unload Connection: close Content-Type: application/json body: true
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+19681 POST /models/load Connection: close Content-Type: application/json body: true
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+--- stderr
+local-ai: WARNING (--force): load other although another LLM is already running (one LLM at a time):
+  pid 1376690  llama-server  <G> GiB RSS  cgroup local-ai-llm.service  cwd /home/omar
+    stop it: kill 1376690
+local-ai: the RAM cap still applies (memory_max = 38G, memory_swap_max = 2G)

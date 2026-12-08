@@ -1,0 +1,5 @@
+case: badsize/fake-gpu: local-ai 
+exit: 2
+--- stdout
+--- stderr
+local-ai: <TMP>/badsize.toml: [llm] memory_max = 'lots' is not a systemd size (e.g. "38G", "512M", "0", "infinity")

@@ -1,0 +1,9 @@
+case: services/services-up: local-ai load nope
+exit: 2
+--- stdout
+--- requests
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+--- stderr
+local-ai: unknown model 'nope'. Available: tiny, other
