@@ -21,20 +21,30 @@ Scope grew mid-task: PR #3 (memory guard, `local-ai run`, exit 3) merged into ma
 - bench/bench.py stays Python but must call the binary for `run` (it called `python local-ai run`).
 
 ## Tasks
-1. [ ] Cargo crate: py-compat helpers, config, http, sys/proc, commands, memory guard, run, monitor (journal,
+1. [x] Cargo crate: py-compat helpers, config, http, sys/proc, commands, memory guard, run, monitor (journal,
        snapshot, frame_lines, watch, TUI).
-2. [ ] Rust unit tests: every test_monitor.py case with the same journal lines.
-3. [ ] tests/test_cli.py + tests/test_memguard.py run the binary from `LOCAL_AI_BIN` (default target/release/local-ai).
-4. [ ] Differential script tests/diff_python_rust.sh (Python taken from git at the pre-port commit): help, status,
+2. [x] Rust unit tests: every test_monitor.py case with the same journal lines.
+3. [x] tests/test_cli.py + tests/test_memguard.py run the binary from `LOCAL_AI_BIN` (default target/release/local-ai).
+4. [x] Differential script tests/diff_python_rust.sh (Python taken from git at the pre-port commit): help, status,
        models, gpu (fake + missing nvidia-smi), bad usage, monitor --once/--json with services down.
-5. [ ] install.sh: cargo build --release, link binary, read config via hidden subcommand, no Python check.
-6. [ ] Real E2E (tests/e2e_real.py): status → up llm → load → test llm → monitor --watch (llm_request_done) →
+5. [x] install.sh: cargo build --release, link binary, read config via hidden subcommand, no Python check.
+6. [x] Real E2E (tests/e2e_real.py): status → up llm → load → test llm → monitor --watch (llm_request_done) →
        up comfy → test comfy → down → restore; no orphans.
-7. [ ] clippy -D warnings, fmt --check. Red-team subagent.
-8. [ ] Delete Python implementation; docs (README, SKILL.md, bench/README); PR.
+7. [x] clippy -D warnings, fmt --check. Red-team subagent.
+8. [x] Delete Python implementation; docs (README, SKILL.md, bench/README); PR.
 
-## Evidence
-(filled as tasks finish)
+## Evidence (2026-12-08)
+- tests/test_cli.py + tests/test_memguard.py against the binary: 37 tests OK (assertions unchanged).
+- cargo test: 20 unit tests OK (the 8 test_monitor.py cases with the same journal lines, plus formats/HTTP/paths).
+- tests/diff_python_rust.py: 206/206 cases same exit code and stdout (fixtures with fake and missing nvidia-smi,
+  bad configs, fake router/ComfyUI servers, redirects, malformed data, 2>&1 ordering, broken pipe). 7 stderr diffs,
+  all a Python traceback vs the one-line error with the same class.
+- tests/e2e_real.py on the RTX 5080: up llm, load inkling-2-mini (8 s), test llm 600 tok at 92.8 tok/s,
+  monitor --watch llm_request_done, up comfy (llm stopped), test comfy, down, state restored, no stray processes. PASS.
+- cargo clippy --all-targets -D warnings and cargo fmt --check clean.
+- Red-team subagent: 18 confirmed divergences, all on error/edge paths; fixed or replicated except the HTTP reason
+  phrase and http_proxy (ureq limits), documented in the PR.
 
 ## Next step
-Task 1.
+Merge the PR; re-run ./install.sh from this checkout to switch the installed CLI (today ~/tools/bin/local-ai points
+at ~/src/local-ai, another checkout with a local edit).

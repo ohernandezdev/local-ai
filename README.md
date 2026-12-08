@@ -132,7 +132,12 @@ cargo clippy -- -D warnings && cargo fmt --check
 ```
 
 They need no GPU and no running service: the binary against a temporary config (a fake `nvidia-smi` on `PATH` where
-GPU output matters), and the monitor's parser against real llama.cpp journal lines. `tests/test_memguard.py` exercises the memory guard on the real mechanisms with a
+GPU output matters), and the monitor's parser (a Rust unit test) against real llama.cpp journal lines.
+
+Two more scripts are run by hand. `tests/diff_python_rust.py` runs the last Python version of the CLI (taken from git)
+and the binary on the same fixtures and fake services, and diffs exit codes and output. `tests/e2e_real.py` drives the
+real services on this machine (load a model, a real completion, the monitor's events, the switch to ComfyUI) and
+puts them back the way it found them. `tests/test_memguard.py` exercises the memory guard on the real mechanisms with a
 systemd user manager: a Python memory hog is OOM-killed inside its `local-ai run` scope while the shell that started
 it survives, a renamed `sleep` called `llama-server` triggers the duplicate refusal, a threshold above the real free
 RAM triggers the RAM refusal, and `install.sh` renders the drop-in in a throwaway `$HOME`. They use test-only unit
