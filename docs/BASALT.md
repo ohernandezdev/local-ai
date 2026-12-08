@@ -50,6 +50,24 @@ structured-output prompt (drafter acceptance ~95%) dominates. The same preset on
 
 So the 450-600 claim reproduces, but for chat at temperature 1.0 expect ~270 tok/s on this card.
 
+## Editing code: where the 500+ shows up
+Rewriting a file the prompt already holds (here `src/text.rs`, 579 lines: add doc comments, return the whole file,
+6000 tokens) is where the drafter accepts nearly everything (95-99%, ~7 tokens a step). Same settings as above,
+temperature 1.0, two runs: **545.8 and 544.5 tok/s** on average over the whole reply. A YouTube test of the same
+setup (Basalt 0.7.1, this pack, RTX 5080 on Windows) reported a 566.5 tok/s peak and a 409.2 average while fixing a
+game, with 167.8 on long prose and 240-326 writing new code.
+
+Two documented tuning knobs, same session (one replicate each, load average 0.5-7):
+
+| | chat | code | long answer | edit | prefill 20k |
+|---|---:|---:|---:|---:|---:|
+| default (`--ple-io direct`, 262k) | 241-297 | 330-334 | 239-245 | 544-546 | 14.4k-16.9k |
+| `--ple-io ram`, 262k | 254-266 | 308-309 | 247-258 | 426-459 | 16.8k-16.9k |
+| `--ple-io direct`, 64k context | 279-282 | 310-348 | 246-254 | 520-529 | 13.7k-17.0k |
+
+Neither beats the default here: the expert cache hit rate is already 91-97% at 262k, and the n-gram reads from the
+NVMe are not the bottleneck. Keep the default.
+
 ## Not measured
 - Quality (GSM8K / HumanEval+) on the Basalt pack. Basalt's own precision page reports KLD 0.071 against BF16.
 - The abliterated and Cyber builds: Basalt runs its own packs, and those builds exist only as GGUF here.

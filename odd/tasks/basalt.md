@@ -33,6 +33,8 @@ long answer, prefill not worse, it fits the 38G cap with 256k context, and GSM8K
   the other 5080 rows. That is where the "450-600 tok/s" figure comes from.
 - Guard E2E with the real engine running: new binary refuses `run -- true` (exit 3, names pid + `basalt`), the
   installed one let it through (exit 0).
+- Code-edit prompt (return a 579-line file with doc comments): 545.8 / 544.5 tok/s average, default settings.
+  `--ple-io ram` and a 64k context did not beat the default (docs/BASALT.md).
 - Raw data: ~/tools/llama.cpp/bench/basalt-0701/ (speed.jsonl, logs/, community/).
 
 ## Decision
