@@ -57,6 +57,10 @@ temperature 1.0, two runs: **545.8 and 544.5 tok/s** on average over the whole r
 setup (Basalt 0.7.1, this pack, RTX 5080 on Windows) reported a 566.5 tok/s peak and a 409.2 average while fixing a
 game, with 167.8 on long prose and 240-326 writing new code.
 
+Strata 0.2.29 (production) on the same edit prompt, ABBA (Strata, Basalt, Basalt, Strata), 6 runs each: Strata
+395-429 tok/s (median 411), Basalt 447-543 (median 483), **+18%**. The load average was 0.7-8 during the four blocks;
+Basalt's spread was wider under load (447 at the busiest).
+
 Two documented tuning knobs, same session (one replicate each, load average 0.5-7):
 
 | | chat | code | long answer | edit | prefill 20k |
