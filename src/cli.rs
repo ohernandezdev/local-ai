@@ -1,0 +1,1246 @@
+//! The commands. Argument handling is deliberately loose and positional (flags anywhere, extra words ignored), and
+//! every message, JSON key and exit code is part of the interface agents and scripts rely on.
+
+use crate::config::{Config, GIB, OOM_SCORE_ADJ, RUN_PREFIX, size_bytes};
+use crate::http::{self, HttpErr};
+use crate::memory::{self, gib};
+use crate::paths;
+use crate::system::{self, may_stop, run};
+use crate::text::{self, Obj, show};
+use crate::{crash, die};
+use regex::Regex;
+use serde_json::{Map, Value, json};
+use std::path::Path;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+const HELP: &str = include_str!("help.txt");
+
+type Res<T> = Result<T, HttpErr>;
+
+/// An error inside a `test` check: (class, message), reported as "<class>: <message>".
+struct CheckErr(String, String);
+
+impl From<HttpErr> for CheckErr {
+    fn from(e: HttpErr) -> Self {
+        let s = e.type_and_message();
+        let (a, b) = s.split_once(": ").unwrap_or((&s, ""));
+        CheckErr(a.into(), b.into())
+    }
+}
+
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(n) if n.is_f64() => "float",
+        Value::Number(_) => "int",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
+    }
+}
+
+/// `v[key]` with the error a missing key or a wrong type gives.
+fn key<'a>(v: &'a Value, k: &str) -> Result<&'a Value, CheckErr> {
+    match v {
+        Value::Object(o) => o
+            .get(k)
+            .ok_or_else(|| CheckErr("KeyError".into(), text::quoted(k))),
+        Value::Array(_) => Err(CheckErr(
+            "TypeError".into(),
+            "list indices must be integers or slices, not str".into(),
+        )),
+        Value::String(_) => Err(CheckErr(
+            "TypeError".into(),
+            "string indices must be integers, not 'str'".into(),
+        )),
+        other => Err(CheckErr(
+            "TypeError".into(),
+            format!("'{}' object is not subscriptable", type_name(other)),
+        )),
+    }
+}
+
+fn index(v: &Value, i: usize) -> Result<&Value, CheckErr> {
+    match v {
+        Value::Array(a) => a
+            .get(i)
+            .ok_or_else(|| CheckErr("IndexError".into(), "list index out of range".into())),
+        Value::Object(o) => o
+            .get(&i.to_string())
+            .ok_or_else(|| CheckErr("KeyError".into(), i.to_string())),
+        other => Err(CheckErr(
+            "TypeError".into(),
+            format!("'{}' object is not subscriptable", type_name(other)),
+        )),
+    }
+}
+
+/// `d.get(k, default)` on a value that must be a dict.
+fn get_or(v: &Value, k: &str, default: Value) -> Result<Value, CheckErr> {
+    match v {
+        Value::Object(o) => Ok(o.get(k).cloned().unwrap_or(default)),
+        other => Err(CheckErr(
+            "AttributeError".into(),
+            format!("'{}' object has no attribute 'get'", type_name(other)),
+        )),
+    }
+}
+
+/// `round(x, 1)`: ints stay ints, floats are rounded.
+fn round1(v: &Value) -> Result<Value, CheckErr> {
+    match v {
+        Value::Number(n) if n.is_f64() => Ok(text::float_value(text::round_to(
+            n.as_f64().unwrap_or(0.0),
+            1,
+        ))),
+        Value::Number(_) => Ok(v.clone()),
+        Value::Bool(b) => Ok(json!(i64::from(*b))),
+        other => Err(CheckErr(
+            "TypeError".into(),
+            format!("type {} doesn't define __round__ method", type_name(other)),
+        )),
+    }
+}
+
+fn emit(obj: &Value, as_json: bool, txt: &str) {
+    if as_json {
+        crate::say!("{}", text::dumps_pretty(obj));
+    } else {
+        crate::say!("{txt}");
+    }
+}
+
+fn expand(cfg: &Config, target: Option<&str>, default: &str) -> Vec<String> {
+    let target = match target {
+        Some(t) if !t.is_empty() => t,
+        _ => default,
+    };
+    if let Some(g) = cfg.group(target) {
+        return g;
+    }
+    if !cfg.has(target) {
+        let mut names = cfg.names();
+        names.extend(["gpu".to_string(), "all".to_string()]);
+        die(
+            &format!(
+                "unknown service '{target}'. Use one of: {}",
+                names.join(", ")
+            ),
+            2,
+        );
+    }
+    vec![target.to_string()]
+}
+
+fn healthy(cfg: &Config, svc: &str) -> bool {
+    let s = cfg.svc(svc);
+    http::healthy(&s.port, &s.health)
+}
+
+fn pid_of(st: &Value) -> i64 {
+    st["pid"].as_i64().unwrap_or(0)
+}
+
+fn now() -> f64 {
+    system::now()
+}
+
+// ---------- LLM models ----------
+
+fn file_size_gb(p: &str) -> Value {
+    let path = paths::path_of(p);
+    match std::fs::metadata(&path) {
+        Ok(m) => text::float_value(text::round_to(m.len() as f64 / 1e9, 1)),
+        Err(_) => Value::Null,
+    }
+}
+
+/// The router's view, or None when it does not answer in the expected shape.
+fn router_models(cfg: &Config) -> Option<Vec<Value>> {
+    let r = http::http_json(&format!("{}/models", cfg.llm_url()), None, 5.0).ok()?;
+    let data = r.as_object()?.get("data")?.as_array()?;
+    let mut out = Vec::new();
+    for m in data {
+        let m = m.as_object()?;
+        let status = match m.get("status") {
+            None => Map::new(),
+            Some(Value::Object(o)) => o.clone(),
+            Some(_) => return None,
+        };
+        let args = match status.get("args") {
+            None => vec![],
+            Some(Value::Array(a)) => a.clone(),
+            Some(_) => return None,
+        };
+        let path = match args.iter().position(|a| a.as_str() == Some("--model")) {
+            Some(i) => Some(args.get(i + 1)?.clone()),
+            None => None,
+        };
+        let size = match &path {
+            Some(Value::String(p)) if !p.is_empty() => file_size_gb(p),
+            Some(Value::String(_)) | None => Value::Null,
+            Some(v) if !text::truthy(v) => Value::Null,
+            Some(_) => return None,
+        };
+        out.push(json!({"id": m.get("id")?.clone(), "status": status.get("value").cloned().unwrap_or(Value::Null),
+                        "file": path.unwrap_or(Value::Null), "size_gb": size}));
+    }
+    Some(out)
+}
+
+/// Router view if it is up; otherwise the presets in models.ini.
+fn llm_models(cfg: &Config) -> Vec<Value> {
+    if healthy(cfg, "llm")
+        && let Some(v) = router_models(cfg)
+    {
+        return v;
+    }
+    let Some(ini) = &cfg.models_ini else {
+        crash(
+            "AttributeError",
+            "'str' object has no attribute 'read_text'",
+        )
+    };
+    let body = match std::fs::read(ini) {
+        Ok(b) => String::from_utf8(b).unwrap_or_else(|e| {
+            let at = e.utf8_error().valid_up_to();
+            let byte = e.as_bytes()[at];
+            crash(
+                "UnicodeDecodeError",
+                &format!("'utf-8' codec can't decode byte 0x{byte:02x} in position {at}: invalid start byte"),
+            )
+        }),
+        Err(e) => crash(system::os_error_name(&e), &system::os_error_text(&e, ini)),
+    };
+    let sec = Regex::new(r"^\[(.+)\]").unwrap();
+    let mut out: Vec<Value> = Vec::new();
+    let mut cur = false;
+    for line in text::splitlines(&body) {
+        let s = text::strip(line);
+        if let Some(m) = sec.captures(s) {
+            cur = &m[1] != "*";
+            if cur {
+                out.push(
+                    json!({"id": &m[1], "status": "router down", "file": null, "size_gb": null}),
+                );
+            }
+        } else if cur && s.starts_with("model =") {
+            let p = text::strip(line.split_once('=').map(|x| x.1).unwrap_or("")).to_string();
+            let last = out.last_mut().unwrap();
+            last["size_gb"] = file_size_gb(&p);
+            last["file"] = json!(p);
+        }
+    }
+    out
+}
+
+fn loaded_llm(cfg: &Config) -> Vec<Value> {
+    llm_models(cfg)
+        .into_iter()
+        .filter(|m| {
+            matches!(
+                m["status"].as_str(),
+                Some("loaded" | "loading" | "sleeping" | "unloading")
+            )
+        })
+        .map(|m| m["id"].clone())
+        .collect()
+}
+
+fn status_of(cfg: &Config, model: &Value) -> Value {
+    llm_models(cfg)
+        .into_iter()
+        .rev()
+        .find(|m| &m["id"] == model)
+        .map(|m| m["status"].clone())
+        .unwrap_or(Value::Null)
+}
+
+/// The router unloads asynchronously: wait until the model is really gone (VRAM freed). 900 s: a dispatcher in
+/// front of the router (llm-dispatch) may stop a model only after the requests it is generating finish.
+fn unload_and_wait(cfg: &Config, model: &Value) -> Res<()> {
+    let timeout = 900.0;
+    http::http_json(
+        &format!("{}/models/unload", cfg.llm_url()),
+        Some(&json!({"model": model})),
+        timeout,
+    )?;
+    let t0 = now();
+    while now() - t0 < timeout {
+        if status_of(cfg, model).as_str() == Some("unloaded") {
+            return Ok(());
+        }
+        system::sleep(1.0);
+    }
+    die(
+        &format!(
+            "{} did not unload within 900 s; see: local-ai logs llm",
+            show(model)
+        ),
+        1,
+    )
+}
+
+// ---------- commands ----------
+
+fn cmd_up(cfg: &Config, target: Option<&str>, force: bool) {
+    for name in expand(cfg, target, "llm") {
+        let svc = cfg.svc(&name);
+        if name == "firecrawl" {
+            crate::say!("firecrawl: starting (docker compose up -d) ...");
+            let r = run(&["docker", "compose", "up", "-d"], Some(firecrawl_dir(cfg)));
+            if r.code != 0 {
+                die(
+                    &format!(
+                        "firecrawl failed to start:\n{}",
+                        text::tail(&r.stdout, 1500)
+                    ),
+                    1,
+                );
+            }
+        } else {
+            let st = system::stray(cfg, svc);
+            if let Some(s) = &st
+                && !may_stop(s, force)
+            {
+                die(&system::foreign_msg(svc, s), 1);
+            }
+            if name == "llm" && system::unit_active(svc) != Some(true) {
+                // a stray llama-server on the port is replaced, not a duplicate
+                memory::guard(
+                    cfg,
+                    "start the LLM service",
+                    force,
+                    false,
+                    st.as_ref().map(pid_of),
+                );
+            }
+            if let Some(s) = &st {
+                crate::say!(
+                    "{name}: port {} is held by an unmanaged process (pid {}: {}); stopping it first",
+                    svc.port,
+                    show(&s["pid"]),
+                    text::head(&show(&s["cmd"]), 80)
+                );
+                system::kill(pid_of(s), 15);
+                system::sleep(3.0);
+            }
+            for o in ["llm", "comfy"].into_iter().filter(|o| *o != name) {
+                let osvc = cfg.svc(o);
+                if system::unit_active(osvc) == Some(true) {
+                    crate::say!("{o}: stopping (shares the GPU with {name})");
+                }
+                let st = system::stray(cfg, osvc);
+                match &st {
+                    Some(s) if may_stop(s, force) => {
+                        crate::say!(
+                            "{o}: stopping unmanaged process pid {} (shares the GPU with {name})",
+                            show(&s["pid"])
+                        );
+                        system::kill(pid_of(s), 15);
+                    }
+                    Some(s) => crate::say!(
+                        "{o}: port {} is held by pid {} ({}), not llama-server/ComfyUI; left running",
+                        osvc.port,
+                        show(&s["pid"]),
+                        text::head(&show(&s["cmd"]), 80)
+                    ),
+                    None => {}
+                }
+            }
+            crate::say!("{name}: starting ...");
+            let r = run(&["systemctl", "--user", "start", svc.unit_arg()], None);
+            if r.code != 0 {
+                die(
+                    &format!(
+                        "{name} failed to start: {}\nsee: local-ai logs {name}",
+                        text::strip(&r.stdout)
+                    ),
+                    1,
+                );
+            }
+        }
+        let t0 = now();
+        loop {
+            if now() - t0 >= 180.0 {
+                die(
+                    &format!("{name} did not answer within 180 s; see: local-ai logs {name}"),
+                    1,
+                );
+            }
+            if healthy(cfg, &name) {
+                crate::say!(
+                    "{name}: up at http://127.0.0.1:{}  ({}s)",
+                    svc.port,
+                    text::fmt_f(now() - t0, 0)
+                );
+                break;
+            }
+            if name != "firecrawl" && system::unit_active(svc) != Some(true) {
+                die(
+                    &format!("{name} exited during startup; see: local-ai logs {name}"),
+                    1,
+                );
+            }
+            system::sleep(1.0);
+        }
+    }
+    if expand(cfg, target, "llm").iter().any(|s| s == "llm") {
+        crate::say!(
+            "llm: models load on first request, or now with: local-ai load <model>  (see: local-ai models)"
+        );
+    }
+}
+
+fn firecrawl_dir(cfg: &Config) -> &Path {
+    cfg.firecrawl_dir.as_deref().unwrap_or_else(|| {
+        crash(
+            "FileNotFoundError",
+            "[Errno 2] No such file or directory: ''",
+        )
+    })
+}
+
+fn cmd_down(cfg: &Config, target: Option<&str>, force: bool) {
+    let mut blocked = Vec::new();
+    for name in expand(cfg, target, "gpu") {
+        let svc = cfg.svc(&name);
+        if name == "firecrawl" {
+            let r = run(&["docker", "compose", "down"], Some(firecrawl_dir(cfg)));
+            if r.code == 0 {
+                crate::say!("firecrawl: stopped");
+            } else {
+                crate::say!("firecrawl: stop failed\n{}", text::tail(&r.stdout, 800));
+            }
+            continue;
+        }
+        let was = system::unit_active(svc);
+        run(&["systemctl", "--user", "stop", svc.unit_arg()], None);
+        let mut st = system::stray(cfg, svc);
+        if let Some(s) = &st {
+            if !may_stop(s, force) {
+                blocked.push(system::foreign_msg(svc, s));
+                st = None;
+            } else {
+                system::kill(pid_of(s), 15);
+                crate::say!("{name}: stopped unmanaged process pid {}", show(&s["pid"]));
+            }
+        }
+        let stopped = was == Some(true) || st.is_some();
+        crate::say!(
+            "{name}: {}",
+            if stopped {
+                "stopped"
+            } else {
+                "was not running"
+            }
+        );
+    }
+    if !blocked.is_empty() {
+        die(&blocked.join("\n"), 1);
+    }
+}
+
+fn cmd_restart(cfg: &Config, target: Option<&str>, force: bool) {
+    let t = Some(target.filter(|t| !t.is_empty()).unwrap_or("llm"));
+    cmd_down(cfg, t, force);
+    system::sleep(1.0);
+    cmd_up(cfg, t, force);
+}
+
+fn cmd_status(cfg: &Config, as_json: bool) {
+    let mut svcs = Obj::new();
+    for s in &cfg.services {
+        let up = healthy(cfg, &s.name);
+        let mut e = Obj::new();
+        e.insert("running".into(), json!(up));
+        e.insert("url".into(), json!(format!("http://127.0.0.1:{}", s.port)));
+        e.insert(
+            "managed_by".into(),
+            json!(if s.has_unit() { "systemd" } else { "docker" }),
+        );
+        e.insert("description".into(), json!(s.desc));
+        if s.has_unit() {
+            e.insert("unit_active".into(), json!(system::unit_active(s)));
+            if let Some(st) = system::stray(cfg, s) {
+                e.insert("unmanaged_process".into(), st);
+            }
+        }
+        if s.name == "llm" && up {
+            e.insert("loaded_models".into(), Value::Array(loaded_llm(cfg)));
+        }
+        if s.name == "llm" {
+            let mut m = match memory::unit_memory(s.unit_arg()) {
+                Value::Object(o) => o,
+                _ => unreachable!(),
+            };
+            m.insert("config_max".into(), json!(cfg.memory_max));
+            m.insert("config_swap_max".into(), json!(cfg.memory_swap_max));
+            e.insert("memory".into(), Value::Object(m));
+        }
+        svcs.insert(s.name.clone(), Value::Object(e));
+    }
+    let g = system::gpu_info();
+    let outside: Vec<Value> = memory::llm_processes(cfg)
+        .into_iter()
+        .filter(|p| !text::truthy(&p["in_service"]))
+        .collect();
+    let mem = memory::status_memory(cfg, &outside);
+    let obj = json!({"services": Value::Object(svcs.clone()), "gpu": g, "memory": mem});
+    let mut lines = Vec::new();
+    for (name, e) in &svcs {
+        let running = text::truthy(&e["running"]);
+        let mark = if running { "●" } else { "○" };
+        let mut extra = String::new();
+        if name == "llm" && running {
+            let loaded: Vec<String> = e["loaded_models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(show)
+                .collect();
+            let l = loaded.join(", ");
+            extra = format!(
+                "  loaded: {}",
+                if l.is_empty() {
+                    "none (loads on first request)".to_string()
+                } else {
+                    l
+                }
+            );
+        }
+        if let Some(u) = e.get("unmanaged_process").filter(|u| text::truthy(u)) {
+            extra += &format!("  [unmanaged pid {}]", show(&u["pid"]));
+        }
+        lines.push(format!(
+            "{mark} {} {}  {}{extra}",
+            text::ljust(name, 10),
+            if running { "up  " } else { "down" },
+            show(&e["url"])
+        ));
+        if name == "llm" {
+            let m = &e["memory"];
+            let want = |s: &str| match size_bytes(s) {
+                Ok(Some(n)) => json!(n),
+                _ => Value::Null,
+            };
+            let mut drift = String::new();
+            if (&m["max_bytes"], &m["swap_max_bytes"])
+                != (&want(&cfg.memory_max), &want(&cfg.memory_swap_max))
+            {
+                drift = format!(
+                    "  (config says {} + swap {}: re-run install.sh)",
+                    cfg.memory_max, cfg.memory_swap_max
+                );
+            }
+            lines.push(format!(
+                "  {}       {}{drift}",
+                " ".repeat(10),
+                memory::fmt_mem(m, 16)
+            ));
+        }
+    }
+    for r in obj["memory"]["runs"].as_array().unwrap() {
+        lines.push(format!(
+            "◆ run scope         {}  {}: {}",
+            memory::fmt_mem(r, 16),
+            show(&r["unit"]),
+            text::head(
+                &text::skip(&show(&r["description"]), "local-ai run: ".len()),
+                70
+            )
+        ));
+    }
+    for p in &outside {
+        let mut l = format!(
+            "! LLM outside the service: pid {} {} {} in {}",
+            show(&p["pid"]),
+            show(&p["name"]),
+            gib(p["rss_bytes"].as_f64().unwrap_or(0.0)),
+            show(&p["unit"])
+        );
+        if text::truthy(&p["workspace"]) {
+            l += &format!(" (workspace {})", show(&p["workspace"]));
+        }
+        lines.push(l);
+    }
+    lines.push(format!(
+        "\nRAM {} available of {} (a model needs {} GiB to start)",
+        gib(obj["memory"]["available_bytes"].as_f64().unwrap_or(0.0)),
+        gib(obj["memory"]["total_bytes"].as_f64().unwrap_or(0.0)),
+        text::fmt_g(cfg.min_available_gb)
+    ));
+    if let Some(g) = &obj["gpu"].as_object() {
+        lines.push(format!("\n{}", gpu_line(g)));
+    }
+    emit(&obj, as_json, &lines.join("\n"));
+}
+
+fn gpu_line(g: &Obj) -> String {
+    format!(
+        "GPU {}: {}/{} MiB VRAM, {}°C, {} W, {}% util",
+        show(&g["name"]),
+        show(&g["vram_used_mib"]),
+        show(&g["vram_total_mib"]),
+        show(&g["temp_c"]),
+        text::fmt_f(g["power_w"].as_f64().unwrap_or(0.0), 0),
+        show(&g["util_pct"])
+    )
+}
+
+fn cmd_models(cfg: &Config, as_json: bool) {
+    let llm = llm_models(cfg);
+    let mut pipes = Vec::new();
+    for p in text::iterate(&cfg.pipelines) {
+        let po = match &p {
+            Value::Object(o) => o,
+            Value::Array(_) => crash(
+                "TypeError",
+                "list indices must be integers or slices, not str",
+            ),
+            Value::String(_) => crash("TypeError", "string indices must be integers, not 'str'"),
+            other => crash(
+                "TypeError",
+                &format!("'{}' object is not subscriptable", type_name(other)),
+            ),
+        };
+        let files = po
+            .get("files")
+            .unwrap_or_else(|| crash("KeyError", "'files'"));
+        let mut present = true;
+        for f in text::iterate(files) {
+            let Value::String(f) = f else {
+                crash(
+                    "TypeError",
+                    &format!(
+                        "unsupported operand type(s) for /: 'PosixPath' and '{}'",
+                        type_name(&f)
+                    ),
+                )
+            };
+            if !cfg.comfy_models.join(&f).exists() {
+                present = false;
+                break;
+            }
+        }
+        let mut o = po.clone();
+        o.insert("installed".into(), json!(present));
+        pipes.push(Value::Object(o));
+    }
+    let listdir = |d: &Path| -> Vec<std::path::PathBuf> {
+        let rd = std::fs::read_dir(d)
+            .unwrap_or_else(|e| crash(system::os_error_name(&e), &system::os_error_text(&e, d)));
+        let mut v: Vec<_> = rd
+            .map(|e| {
+                e.unwrap_or_else(|e| {
+                    crash(system::os_error_name(&e), &system::os_error_text(&e, d))
+                })
+                .path()
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let utf8_name = |p: &Path| -> String {
+        let n = p.file_name().unwrap_or_default();
+        n.to_str().map(String::from).unwrap_or_else(|| {
+            crash(
+                "UnicodeEncodeError",
+                "'utf-8' codec can't encode characters: surrogates not allowed",
+            )
+        })
+    };
+    let mut files = Obj::new();
+    if cfg.comfy_models.exists() {
+        for d in listdir(&cfg.comfy_models) {
+            if !d.is_dir() {
+                continue;
+            }
+            let mut items = Vec::new();
+            for f in listdir(&d) {
+                let raw = f
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                if f.is_file()
+                    && [".safetensors", ".gguf", ".ckpt", ".pt"].contains(&paths::suffix(&raw))
+                {
+                    let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+                    items.push(json!({"file": utf8_name(&f), "size_gb": text::float_value(text::round_to(size as f64 / 1e9, 1))}));
+                }
+            }
+            if !items.is_empty() {
+                files.insert(utf8_name(&d), Value::Array(items));
+            }
+        }
+    }
+    let obj =
+        json!({"llm": llm, "comfy_pipelines": pipes, "comfy_files": Value::Object(files.clone())});
+    let mut lines = vec!["LLM (local-ai up llm · local-ai load <id>)".to_string()];
+    for m in &llm {
+        lines.push(format!(
+            "  {} {}  {}",
+            text::ljust(&text::spec(&m["id"]), 28),
+            text::rjust(&format!("{} GB", show(&m["size_gb"])), 8),
+            show(&m["status"])
+        ));
+    }
+    lines.push("\nComfyUI pipelines (local-ai up comfy)".into());
+    for p in &pipes {
+        let f = |k: &str| {
+            text::spec(
+                p.get(k)
+                    .unwrap_or_else(|| crash("KeyError", &text::quoted(k))),
+            )
+        };
+        lines.push(format!(
+            "  {} {} {} {}",
+            text::ljust(&f("name"), 8),
+            text::ljust(&f("kind"), 12),
+            text::ljust(&f("model"), 24),
+            if text::truthy(&p["installed"]) {
+                "installed"
+            } else {
+                "MISSING FILES"
+            }
+        ));
+        lines.push(format!(
+            "           {}",
+            show(p.get("run").unwrap_or_else(|| crash("KeyError", "'run'")))
+        ));
+    }
+    lines.push("\nComfyUI model files".into());
+    for (d, items) in &files {
+        lines.push(format!("  {d}/"));
+        for it in items.as_array().unwrap() {
+            lines.push(format!(
+                "    {} {} GB",
+                text::ljust(&show(&it["file"]), 66),
+                text::rjust(&show(&it["size_gb"]), 5)
+            ));
+        }
+    }
+    emit(&obj, as_json, &lines.join("\n"));
+}
+
+fn cmd_load(cfg: &Config, model: Option<&str>, force: bool) -> Res<()> {
+    let model = match model {
+        Some(m) if !m.is_empty() => m,
+        _ => die("usage: local-ai load <model>   (see: local-ai models)", 2),
+    };
+    let was_up = healthy(cfg, "llm");
+    if !was_up {
+        cmd_up(cfg, Some("llm"), force); // runs the guard
+    }
+    let mv = json!(model);
+    let ids: Vec<Value> = llm_models(cfg)
+        .into_iter()
+        .map(|m| m["id"].clone())
+        .collect();
+    if !ids.contains(&mv) {
+        let list: Vec<String> = ids.iter().map(show).collect();
+        die(
+            &format!("unknown model '{model}'. Available: {}", list.join(", ")),
+            2,
+        );
+    }
+    let loaded = loaded_llm(cfg);
+    for other in &loaded {
+        if other != &mv {
+            unload_and_wait(cfg, other)?;
+            crate::say!("llm: unloaded {}", show(other));
+        }
+    }
+    if was_up && !loaded.contains(&mv) {
+        // after the unloads, so the RAM they held counts as available
+        memory::guard(cfg, &format!("load {model}"), force, false, None);
+    }
+    crate::say!("llm: loading {model} ...");
+    http::http_json(
+        &format!("{}/models/load", cfg.llm_url()),
+        Some(&json!({"model": model})),
+        300.0,
+    )?;
+    let t0 = now();
+    let mut st = Value::Null;
+    while now() - t0 < 300.0 {
+        st = status_of(cfg, &mv);
+        if st.as_str() == Some("loaded") {
+            crate::say!("llm: {model} loaded ({}s)", text::fmt_f(now() - t0, 0));
+            return Ok(());
+        }
+        if !(st.is_null() || matches!(st.as_str(), Some("loading" | "unloaded"))) {
+            break;
+        }
+        system::sleep(2.0);
+    }
+    die(
+        &format!(
+            "{model} did not load (status: {}); see: local-ai logs llm",
+            show(&st)
+        ),
+        1,
+    )
+}
+
+fn cmd_unload(cfg: &Config, model: Option<&str>) -> Res<()> {
+    if !healthy(cfg, "llm") {
+        crate::say!("llm: router is down, nothing loaded");
+        return Ok(());
+    }
+    let targets = match model {
+        Some(m) if !m.is_empty() => vec![json!(m)],
+        _ => loaded_llm(cfg),
+    };
+    if targets.is_empty() {
+        crate::say!("llm: no model loaded");
+    }
+    for m in &targets {
+        unload_and_wait(cfg, m)?;
+        crate::say!("llm: unloaded {}", show(m));
+    }
+    Ok(())
+}
+
+fn test_llm(cfg: &Config) -> Result<Value, CheckErr> {
+    let loaded = loaded_llm(cfg);
+    let model = match loaded.first() {
+        Some(m) => m.clone(),
+        None if text::truthy(&cfg.default_model) => cfg.default_model.clone(),
+        None => index(&Value::Array(llm_models(cfg)), 0)?["id"].clone(),
+    };
+    let t0 = now();
+    let body = json!({"model": model, "max_tokens": 600, "ignore_eos": true,
+                      "messages": [{"role": "user", "content": "Write 200 words about the history of the printing press."}]});
+    let r = http::http_json(
+        &format!("{}/v1/chat/completions", cfg.llm_url()),
+        Some(&body),
+        600.0,
+    )?;
+    let tm = get_or(&r, "timings", json!({}))?;
+    let msg = key(index(key(&r, "choices")?, 0)?, "message")?;
+    let n = get_or(&tm, "predicted_n", json!(0))?;
+    let positive = match &n {
+        Value::Number(x) => x.as_f64().unwrap_or(0.0) > 0.0,
+        Value::Bool(b) => *b,
+        other => {
+            return Err(CheckErr(
+                "TypeError".into(),
+                format!(
+                    "'>' not supported between instances of '{}' and 'int'",
+                    type_name(other)
+                ),
+            ));
+        }
+    };
+    let generated = positive && {
+        let c = get_or(msg, "content", Value::Null)?;
+        text::truthy(&c) || text::truthy(&get_or(msg, "reasoning_content", Value::Null)?)
+    };
+    let tps = round1(&get_or(&tm, "predicted_per_second", json!(0))?)?;
+    Ok(
+        json!({"ok": generated, "model": model, "tokens": n, "tok_per_s": tps,
+              "seconds": text::float_value(text::round_to(now() - t0, 1))}),
+    )
+}
+
+fn test_comfy(cfg: &Config) -> Result<Value, CheckErr> {
+    let s = http::http_json(&format!("{}/system_stats", cfg.comfy_url()), None, 5.0)?;
+    let version = key(key(&s, "system")?, "comfyui_version")?.clone();
+    let device = key(index(key(&s, "devices")?, 0)?, "name")?.clone();
+    Ok(json!({"ok": true, "version": version, "device": device}))
+}
+
+fn test_firecrawl(cfg: &Config) -> Result<Value, CheckErr> {
+    let url = format!("http://127.0.0.1:{}/v2/scrape", cfg.svc("firecrawl").port);
+    let r = http::http_json(
+        &url,
+        Some(&json!({"url": "https://example.com", "formats": ["markdown"]})),
+        120.0,
+    )?;
+    let ok = text::truthy(&get_or(&r, "success", Value::Null)?);
+    let data = get_or(&r, "data", json!({}))?;
+    let md = get_or(&data, "markdown", json!(""))?;
+    let chars = match &md {
+        Value::String(s) => s.chars().count(),
+        Value::Array(a) => a.len(),
+        Value::Object(o) => o.len(),
+        other => {
+            return Err(CheckErr(
+                "TypeError".into(),
+                format!("object of type '{}' has no len()", type_name(other)),
+            ));
+        }
+    };
+    Ok(json!({"ok": ok, "chars": chars}))
+}
+
+fn cmd_test(cfg: &Config, target: Option<&str>, as_json: bool) -> i32 {
+    let svcs: Vec<String> = match target {
+        Some(t) if !t.is_empty() => expand(cfg, Some(t), ""),
+        _ => cfg
+            .names()
+            .into_iter()
+            .filter(|s| healthy(cfg, s))
+            .collect(),
+    };
+    if svcs.is_empty() {
+        die(
+            "nothing is running; start something with: local-ai up [llm|comfy|firecrawl]",
+            1,
+        );
+    }
+    let mut results = Obj::new();
+    let mut ok = true;
+    for svc in &svcs {
+        if !healthy(cfg, svc) {
+            results.insert(svc.clone(), json!({"ok": false, "error": "not running"}));
+            ok = false;
+            continue;
+        }
+        let r = match svc.as_str() {
+            "llm" => test_llm(cfg),
+            "comfy" => test_comfy(cfg),
+            _ => test_firecrawl(cfg),
+        };
+        let r = r.unwrap_or_else(
+            |CheckErr(c, m)| json!({"ok": false, "error": text::head(&format!("{c}: {m}"), 200)}),
+        );
+        ok &= text::truthy(&r["ok"]);
+        results.insert(svc.clone(), r);
+    }
+    let mut lines = Vec::new();
+    for (svc, r) in &results {
+        let detail: Vec<String> = r
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| *k != "ok")
+            .map(|(k, v)| format!("{k}={}", show(v)))
+            .collect();
+        lines.push(format!(
+            "{}  {} {}",
+            if text::truthy(&r["ok"]) {
+                "PASS"
+            } else {
+                "FAIL"
+            },
+            text::ljust(svc, 10),
+            detail.join(", ")
+        ));
+    }
+    emit(
+        &json!({"ok": ok, "results": Value::Object(results)}),
+        as_json,
+        &lines.join("\n"),
+    );
+    if ok { 0 } else { 1 }
+}
+
+fn cmd_gpu(as_json: bool) {
+    let Some(g) = system::gpu_info() else {
+        die("nvidia-smi not found", 1)
+    };
+    let go = g.as_object().unwrap();
+    let line = gpu_line(go);
+    let mut lines = vec![line.strip_prefix("GPU ").unwrap_or(&line).to_string()];
+    for p in g["processes"].as_array().unwrap() {
+        lines.push(format!(
+            "  pid {} {} {} MiB",
+            text::ljust(&show(&p["pid"]), 8),
+            text::ljust(&show(&p["process"]), 20),
+            show(&p["vram_mib"])
+        ));
+    }
+    emit(&g, as_json, &lines.join("\n"));
+}
+
+fn cmd_logs(cfg: &Config, svc: Option<&str>, follow: bool) -> ! {
+    use std::os::unix::process::CommandExt;
+    let Some(svc) = svc.filter(|s| cfg.has(s)) else {
+        die("usage: local-ai logs <llm|comfy|firecrawl> [-f]", 2)
+    };
+    let mut cmd: Vec<String> = if svc == "firecrawl" {
+        let d = firecrawl_dir(cfg);
+        if let Err(e) = std::env::set_current_dir(d) {
+            crash(system::os_error_name(&e), &system::os_error_text(&e, d));
+        }
+        ["docker", "compose", "logs", "--tail", "100"]
+            .map(String::from)
+            .to_vec()
+    } else {
+        [
+            "journalctl",
+            "--user",
+            "-u",
+            cfg.svc(svc).unit_arg(),
+            "-n",
+            "100",
+            "--no-pager",
+        ]
+        .map(String::from)
+        .to_vec()
+    };
+    if follow {
+        cmd.push("-f".into());
+    }
+    let mut c = std::process::Command::new(&cmd[0]);
+    c.args(&cmd[1..]);
+    // The program inherits an ignored SIGPIPE, as it always has (`logs | head` ends quietly).
+    unsafe {
+        c.pre_exec(|| {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let e = c.exec();
+    crash(
+        system::os_error_name(&e),
+        &format!("{}: {}", system::errno_text(&e), text::quoted(&cmd[0])),
+    )
+}
+
+static RUN_CHILD: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn forward_signal(sig: libc::c_int) {
+    let pid = RUN_CHILD.load(Ordering::SeqCst);
+    if pid > 0 {
+        unsafe { libc::kill(pid, sig) };
+    }
+}
+
+fn random_hex3() -> String {
+    let mut b = [0u8; 3];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut b);
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let mut force = false;
+    let mut i = 0;
+    while i < argv.len() && argv[i].starts_with('-') {
+        if argv[i] == "--" {
+            i += 1;
+            break;
+        }
+        if argv[i] != "--force" {
+            die(
+                &format!(
+                    "run: unknown option '{}'; put the command after --",
+                    argv[i]
+                ),
+                2,
+            );
+        }
+        force = true;
+        i += 1;
+    }
+    let cmd = &argv[i..];
+    if cmd.is_empty() {
+        die("usage: local-ai run [--force] [--] <command> [args...]", 2);
+    }
+    if system::which("systemd-run").is_none() {
+        die(
+            "run: systemd-run not found; it needs systemd with a user manager",
+            1,
+        );
+    }
+    let prog = paths::basename(&cmd[0]);
+    memory::guard(cfg, &format!("run {prog}"), force, true, None);
+    let unit = format!("{RUN_PREFIX}{}-{}", system::getpid(), random_hex3());
+    eprintln!(
+        "local-ai: running in {unit}.scope (memory_max {}, memory_swap_max {}, oom_score_adj {OOM_SCORE_ADJ})",
+        cfg.memory_max, cfg.memory_swap_max
+    );
+    let desc = format!(
+        "--description=local-ai run: {}",
+        text::head(&text::shlex_join(cmd), 200)
+    );
+    let mut c = std::process::Command::new("systemd-run");
+    c.args([
+        "--user",
+        "--scope",
+        "--quiet",
+        &format!("--unit={unit}"),
+        &desc,
+    ])
+    .args([
+        "-p",
+        &format!("MemoryMax={}", cfg.memory_max),
+        "-p",
+        &format!("MemorySwapMax={}", cfg.memory_swap_max),
+    ])
+    .arg("--")
+    .args(cmd);
+    // OOMScoreAdjust= is not a scope property; the value is inherited through systemd-run's exec.
+    unsafe {
+        c.pre_exec(|| {
+            let path = c"/proc/self/oom_score_adj";
+            let fd = libc::open(path.as_ptr(), libc::O_WRONLY);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let v = b"800";
+            let n = libc::write(fd, v.as_ptr().cast(), v.len());
+            libc::close(fd);
+            if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => crash(system::os_error_name(&e), &system::errno_text(&e)),
+    };
+    RUN_CHILD.store(child.id() as i32, Ordering::SeqCst);
+    unsafe {
+        // Ctrl-C reaches the command itself (same process group); SIGTERM/SIGHUP are passed on to it.
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        let h = forward_signal as *const () as libc::sighandler_t;
+        libc::signal(libc::SIGTERM, h);
+        libc::signal(libc::SIGHUP, h);
+    }
+    let st = loop {
+        match child.wait() {
+            Ok(s) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => crash(system::os_error_name(&e), &system::errno_text(&e)),
+        }
+    };
+    let scope = format!("{unit}.scope");
+    let result = run(
+        &[
+            "systemctl",
+            "--user",
+            "show",
+            &scope,
+            "-p",
+            "Result",
+            "--value",
+        ],
+        None,
+    )
+    .stdout;
+    run(&["systemctl", "--user", "reset-failed", &scope], None); // a failed scope would stay listed
+    if text::strip(&result) == "oom-kill" {
+        eprintln!(
+            "local-ai: the kernel OOM killer stopped {prog}: it went over memory_max = {} (+ memory_swap_max = {}) in \
+             {scope}. Only that scope was killed.",
+            cfg.memory_max, cfg.memory_swap_max
+        );
+    }
+    match st.code() {
+        Some(c) => c,
+        None => 128 + st.signal().unwrap_or(0),
+    }
+}
+
+/// Hidden `__internal <fn> <json-args>`: the pure decisions the Python-side test suite checks, run in this binary.
+fn internal(cfg: &Config, args: &[String]) -> i32 {
+    let name = args.first().map(String::as_str).unwrap_or("");
+    let a: Vec<Value> = args
+        .get(1)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let arg = |i: usize| a.get(i).cloned().unwrap_or(Value::Null);
+    let strs = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .map(|x| x.iter().map(show).collect())
+            .unwrap_or_default()
+    };
+    let out = match name {
+        "service_kind" => {
+            let cwd = arg(1);
+            json!(system::service_kind(
+                &strs(&arg(0)),
+                cwd.as_str(),
+                &cfg.comfy_dir
+            ))
+        }
+        "listener_pid" => json!(system::listener_pid(&show(&arg(0)), &show(&arg(1)))),
+        "may_stop" => json!(may_stop(&arg(0), text::truthy(&arg(1)))),
+        "foreign_msg" => json!(system::foreign_msg(cfg.svc(&show(&arg(0))), &arg(1))),
+        "size_bytes" => match size_bytes(&show(&arg(0))) {
+            Ok(Some(n)) => json!(n),
+            Ok(None) => Value::Null,
+            Err(()) => json!(false),
+        },
+        "constants" => json!({"MEMORY_MAX": cfg.memory_max, "MEMORY_SWAP_MAX": cfg.memory_swap_max,
+                               "MIN_AVAILABLE_GB": text::float_value(cfg.min_available_gb), "GIB": GIB as i64}),
+        _ => die(&format!("unknown internal function '{name}'"), 2),
+    };
+    crate::say!("{}", text::dumps(&out));
+    0
+}
+
+pub fn main(cfg: &Config, argv: &[String]) -> i32 {
+    if argv.first().map(String::as_str) == Some("run") {
+        // everything after `run` belongs to the command: no global flag parsing
+        return cmd_run(cfg, &argv[1..]);
+    }
+    if argv.first().map(String::as_str) == Some("__internal") {
+        return internal(cfg, &argv[1..]);
+    }
+    let has = |f: &str| argv.iter().any(|a| a == f);
+    let as_json = has("--json");
+    let follow = has("-f") || has("--follow");
+    let force = has("--force");
+    let args: Vec<&str> = argv
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !matches!(*a, "--json" | "-f" | "--follow" | "--force"))
+        .collect();
+    if args.is_empty() || matches!(args[0], "help" | "-h" | "--help") {
+        crate::say!("{HELP}");
+        return 0;
+    }
+    let (cmd, arg) = (args[0], args.get(1).copied());
+    let res: Res<i32> = match cmd {
+        "up" | "start" => {
+            cmd_up(cfg, arg, force);
+            Ok(0)
+        }
+        "down" | "stop" => {
+            cmd_down(cfg, arg, force);
+            Ok(0)
+        }
+        "restart" => {
+            cmd_restart(cfg, arg, force);
+            Ok(0)
+        }
+        "status" | "ps" => {
+            cmd_status(cfg, as_json);
+            Ok(0)
+        }
+        "models" | "ls" => {
+            cmd_models(cfg, as_json);
+            Ok(0)
+        }
+        "load" => cmd_load(cfg, arg, force).map(|_| 0),
+        "unload" => cmd_unload(cfg, arg).map(|_| 0),
+        "test" => Ok(cmd_test(cfg, arg, as_json)),
+        "gpu" => {
+            cmd_gpu(as_json);
+            Ok(0)
+        }
+        "logs" => cmd_logs(cfg, arg, follow),
+        "monitor" | "top" => Ok(crate::monitor::main(&argv[1..], cfg)),
+        _ => die(&format!("unknown command '{cmd}'. Run: local-ai help"), 2),
+    };
+    match res {
+        Ok(c) => c,
+        Err(HttpErr::Status {
+            code, url, body, ..
+        }) => die(&format!("HTTP {code} from {url}: {body}"), 1),
+        Err(HttpErr::Url(reason)) => die(&format!("cannot reach service: {reason}"), 1),
+        Err(HttpErr::Other(class, msg)) => crash(class, &msg),
+    }
+}

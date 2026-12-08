@@ -1,6 +1,4 @@
 """CLI tests that need no GPU and touch no running service (ports point at nothing)."""
-import importlib.machinery
-import importlib.util
 import json
 import os
 import shutil
@@ -15,7 +13,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CLI = ROOT / "local-ai"
+# The CLI under test: the Rust binary (cargo build --release), or another build through $LOCAL_AI_BIN.
+CLI = Path(os.environ.get("LOCAL_AI_BIN") or ROOT / "target/release/local-ai")
 
 
 class CliBase(unittest.TestCase):
@@ -57,7 +56,7 @@ class CliBase(unittest.TestCase):
         cls.tmp.cleanup()
 
     def run_cli(self, *args):
-        return subprocess.run([sys.executable, str(CLI), *args], env=self.env, capture_output=True, text=True, timeout=60)
+        return subprocess.run([str(CLI), *args], env=self.env, capture_output=True, text=True, timeout=60)
 
 
 class CliTest(CliBase):
@@ -105,21 +104,75 @@ class CliTest(CliBase):
         self.assertIn("nothing is running", r.stderr)
 
 
+class BinaryCli:
+    """The CLI functions these tests call, evaluated by the binary under a test config.
+
+    Pure decisions go through the hidden `__internal <name> <json-args>` subcommand. gpu_info() runs the real
+    `gpu --json` path against a fake nvidia-smi on PATH that prints what `self.run(cmd)` returns for each query, so a
+    test sets `cli.run` (and `cli.shutil.which`) exactly as it did against the Python module.
+    """
+
+    GPU_QUERIES = (["nvidia-smi", "--query-gpu=name,memory.used,memory.total,temperature.gpu,power.draw,utilization.gpu",
+                    "--format=csv,noheader,nounits"],
+                   ["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"])
+
+    def __init__(self, config):
+        self.env = {**os.environ, "LOCAL_AI_CONFIG": str(config)}
+        self.shutil = types.SimpleNamespace(which=shutil.which)   # a test may replace .which; never the real module
+        self.run = None
+
+    def _call(self, name, *args):
+        r = subprocess.run([str(CLI), "__internal", name, json.dumps(args)], env=self.env, capture_output=True,
+                           text=True, timeout=60)
+        if r.returncode:
+            raise RuntimeError(f"{name}{args}: exit {r.returncode}: {r.stderr}")
+        return json.loads(r.stdout)
+
+    def __getattr__(self, name):                 # MEMORY_MAX, MEMORY_SWAP_MAX, MIN_AVAILABLE_GB, GIB
+        consts = self._call("constants")
+        if name in consts:
+            return consts[name]
+        raise AttributeError(name)
+
+    def service_kind(self, argv, cwd=None):
+        return self._call("service_kind", list(argv), cwd)
+
+    def listener_pid(self, ss_output, port):
+        return self._call("listener_pid", ss_output, port)
+
+    def may_stop(self, owner, force=False):
+        return self._call("may_stop", owner, force)
+
+    def foreign_msg(self, svc, owner):
+        return self._call("foreign_msg", svc, owner)
+
+    def size_bytes(self, value):
+        return self._call("size_bytes", value)
+
+    def gpu_info(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = "/nonexistent"                    # no nvidia-smi anywhere on PATH
+            if self.shutil.which("nvidia-smi"):
+                script = ["#!/bin/sh", 'case "$1" in']
+                for n, cmd in enumerate(self.GPU_QUERIES):
+                    (Path(d) / f"{n}.out").write_text(self.run(cmd).stdout + "\n")
+                    script.append(f'  {cmd[1].split("=")[0]}=*) cat "{d}/{n}.out";;')
+                fake = Path(d) / "nvidia-smi"
+                fake.write_text("\n".join(script + ["esac", ""]))
+                fake.chmod(0o755)
+                path = f"{d}:/usr/bin:/bin"
+            r = subprocess.run([str(CLI), "gpu", "--json"], env={**self.env, "PATH": path}, capture_output=True,
+                               text=True, timeout=60)
+        if r.returncode == 1 and "nvidia-smi not found" in r.stderr:
+            return None
+        if r.returncode:
+            raise RuntimeError(r.stderr)
+        return json.loads(r.stdout)
+
+
 def load_cli(config):
-    """Import the extension-less CLI script as a module, pointed at a test config."""
-    old = os.environ.get("LOCAL_AI_CONFIG")
-    os.environ["LOCAL_AI_CONFIG"] = str(config)
-    try:
-        loader = importlib.machinery.SourceFileLoader("local_ai_cli", str(CLI))
-        spec = importlib.util.spec_from_loader("local_ai_cli", loader)
-        mod = importlib.util.module_from_spec(spec)
-        loader.exec_module(mod)
-        return mod
-    finally:
-        if old is None:
-            del os.environ["LOCAL_AI_CONFIG"]
-        else:
-            os.environ["LOCAL_AI_CONFIG"] = old
+    """The CLI as an object with the functions the tests check, pointed at a test config (see BinaryCli)."""
+    return BinaryCli(config)
 
 
 class GpuInfoParseTest(unittest.TestCase):

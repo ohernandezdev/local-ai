@@ -6,20 +6,16 @@ BIN="${LOCAL_AI_BIN:-$HOME/.local/bin}"
 CONF_DIR="$HOME/.config/local-ai"
 UNIT_DIR="${LOCAL_AI_UNIT_DIR:-$HOME/.config/systemd/user}"
 
-python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' \
-  || { echo "local-ai needs Python 3.11+ (tomllib)"; exit 1; }
+command -v cargo >/dev/null || { echo "local-ai is built with Rust: install a toolchain (https://rustup.rs) and re-run"; exit 1; }
+cargo build --release --manifest-path "$HERE/Cargo.toml"
+LOCAL_AI="$HERE/target/release/local-ai"
 
 mkdir -p "$BIN" "$CONF_DIR" "$UNIT_DIR"
-ln -sf "$HERE/local-ai" "$BIN/local-ai"
+ln -sf "$LOCAL_AI" "$BIN/local-ai"
 [ -f "$CONF_DIR/config.toml" ] || { cp "$HERE/config.example.toml" "$CONF_DIR/config.toml"; echo "created $CONF_DIR/config.toml — edit it"; }
 
 # Read the unit names and commands from the config (with ~ expanded) and render the unit templates.
-read_cfg() { python3 - "$CONF_DIR/config.toml" "$1" "$2" "$3" <<'PY'
-import os, sys, tomllib
-cfg = tomllib.load(open(sys.argv[1], "rb"))
-print(os.path.expanduser(str(cfg.get(sys.argv[2], {}).get(sys.argv[3], sys.argv[4]))))
-PY
-}
+read_cfg() { "$LOCAL_AI" __read-config "$CONF_DIR/config.toml" "$1" "$2" "$3"; }
 LLM_UNIT=$(read_cfg llm unit local-ai-llm.service)
 COMFY_UNIT=$(read_cfg comfy unit local-ai-comfy.service)
 LLM_COMMAND=$(read_cfg llm command "$HOME/llm/llm-server")

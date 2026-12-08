@@ -20,7 +20,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CLI = ROOT / "local-ai"
+CLI = Path(os.environ.get("LOCAL_AI_BIN") or ROOT / "target/release/local-ai")   # the Rust binary
 GIB = 1024 ** 3
 UNIT = "local-ai-test-memguard-llm"          # never the real local-ai-llm.service
 # uutils coreutils (Ubuntu 25.10+) is one multicall binary that picks its program from the file name, so a copy named
@@ -89,7 +89,7 @@ class MemGuardTest(unittest.TestCase):
 
     def cli(self, *args, config=None, timeout=60):
         env = {**os.environ, "LOCAL_AI_CONFIG": str(config or self.config())}
-        return subprocess.run([sys.executable, str(CLI), *args], env=env, capture_output=True, text=True,
+        return subprocess.run([str(CLI), *args], env=env, capture_output=True, text=True,
                               timeout=timeout)
 
     def fake_llama_server(self):
@@ -111,7 +111,7 @@ class MemGuardTest(unittest.TestCase):
 
     def test_hog_is_oom_killed_inside_its_scope_and_the_parent_shell_survives(self):
         config = self.config(memory_max="1G", memory_swap_max="0")
-        script = (f'"{sys.executable}" "{CLI}" run --force -- "{sys.executable}" "{self.dir}/hog.py" 3 0; '
+        script = (f'"{CLI}" run --force -- "{sys.executable}" "{self.dir}/hog.py" 3 0; '
                   f'echo "parent shell alive, rc=$?"')
         r = subprocess.run(["bash", "-c", script], env={**os.environ, "LOCAL_AI_CONFIG": str(config)},
                            capture_output=True, text=True, timeout=120)
@@ -233,7 +233,7 @@ class MemGuardTest(unittest.TestCase):
 
     def test_status_and_monitor_show_a_run_scope_against_its_cap(self):
         config = self.config(memory_max="1G")
-        p = subprocess.Popen([sys.executable, str(CLI), "run", "--force", "--", sys.executable,
+        p = subprocess.Popen([str(CLI), "run", "--force", "--", sys.executable,
                               str(self.dir / "hog.py"), "0.3", "60"], env={**os.environ, "LOCAL_AI_CONFIG": str(config)},
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
         self.procs.append(p)
@@ -303,7 +303,7 @@ class SizeTest(unittest.TestCase):
     def test_bad_size_in_config_is_bad_usage(self):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "c.toml").write_text('[llm]\nmemory_max = "lots"\n')
-            r = subprocess.run([sys.executable, str(CLI), "help"], capture_output=True, text=True,
+            r = subprocess.run([str(CLI), "help"], capture_output=True, text=True,
                                env={**os.environ, "LOCAL_AI_CONFIG": f"{d}/c.toml"})
             self.assertEqual(r.returncode, 2)
             self.assertIn("is not a systemd size", r.stderr)
@@ -317,7 +317,10 @@ class InstallRenderTest(unittest.TestCase):
         (d / ".config/local-ai").mkdir(parents=True)
         (d / ".config/local-ai/config.toml").write_text(f'[llm]\ncommand = "~/bin/llm-server"\n{llm_toml}')
         r = subprocess.run(["bash", str(ROOT / "install.sh")], capture_output=True, text=True,
-                           env={**os.environ, "HOME": str(d), "LOCAL_AI_BIN": str(d / "bin"), "LOCAL_AI_SKIP_RELOAD": "1"})
+                           env={**os.environ, "HOME": str(d), "LOCAL_AI_BIN": str(d / "bin"), "LOCAL_AI_SKIP_RELOAD": "1",
+                                # install.sh runs cargo: keep the real toolchain while $HOME is the throwaway one
+                                "CARGO_HOME": os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")),
+                                "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup"))})
         units = d / ".config/systemd/user"
         return r, units
 
