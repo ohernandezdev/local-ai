@@ -122,6 +122,9 @@ prefill, needle retrieved at 213k tokens. Mainline llama.cpp
 managed 61.5 tok/s at 32k on the same box; the Unsloth build's banded flash attention for Inkling is what makes
 256k fit.
 
+`docs/QWEN4-STRATA.md`: Qwen4-35B-A3B (and an abliterated build) on Strata 0.2.29 with the DFlash2 drafter on the same
+PC, ~1.5x the decode speed of Strata 0.2.28 + MTP (about 250 and 237 tok/s against 167 and 151, measured back to back).
+
 ## Tests
 
 ```
