@@ -15,7 +15,11 @@ another LLM runs or RAM is short (--force overrides the refusal, not the cap).
 import argparse, json, os, signal, subprocess, sys, time, urllib.request
 
 PORT = 8099
-LOCAL_AI = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "local-ai")
+# The repo's CLI binary (built by install.sh / cargo build --release). $LOCAL_AI_BIN may name another build; install.sh
+# reads the same variable as its link directory, so only a file counts here.
+LOCAL_AI = os.environ.get("LOCAL_AI_BIN", "")
+if not os.path.isfile(LOCAL_AI):
+    LOCAL_AI = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", "local-ai")
 
 
 def post(body, timeout=1800):
@@ -59,7 +63,7 @@ def main():
         pass
     cmd = [f"{a.bin}/llama-server", "-m", a.model, "--host", "127.0.0.1", "--port", str(PORT),
            "--jinja", "-np", "1", "--temp", "1.0", "--top-p", "1.0", "--top-k", "0", "--min-p", "0.0"] + extra
-    cmd = [sys.executable, LOCAL_AI, "run"] + (["--force"] if a.force else []) + ["--"] + cmd
+    cmd = [LOCAL_AI, "run"] + (["--force"] if a.force else []) + ["--"] + cmd
     p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
     res = {"label": a.label, "args": " ".join(extra)}
     try:
