@@ -1,0 +1,5 @@
+case: basic/no-gpu: local-ai gpu --json
+exit: 1
+--- stdout
+--- stderr
+local-ai: nvidia-smi not found

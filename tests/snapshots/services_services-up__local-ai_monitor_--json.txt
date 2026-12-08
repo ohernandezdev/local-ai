@@ -1,0 +1,80 @@
+case: services/services-up: local-ai monitor --json
+exit: 0
+--- stdout
+{
+  "time": "<T>",
+  "services": {
+    "llm": {
+      "state": "inactive",
+      "healthy": true,
+      "uptime_s": null
+    },
+    "comfy": {
+      "state": "inactive",
+      "healthy": true,
+      "uptime_s": null
+    }
+  },
+  "gpu": {
+    "name": "RTX 5080",
+    "util": 18,
+    "used": 3636,
+    "total": 16303,
+    "temp": 34,
+    "power": 44.98,
+    "sm": 2700,
+    "mem": 15001
+  },
+  "llm": {
+    "models": {
+      "tiny": "loaded",
+      "other": "unloaded"
+    },
+    "slot": {
+      "is_processing": false,
+      "id_task": 5.0,
+      "n_ctx": 4096,
+      "n_prompt_tokens": 100,
+      "n_prompt_tokens_cache": 50,
+      "n_prompt_tokens_processed": 50
+    },
+    "metrics": {
+      "prompt_tokens_total": 1234.0,
+      "tokens_predicted_total": 99.0,
+      "n_decode_total": 7.0,
+      "requests_deferred": NaN
+    }
+  },
+  "comfy": {
+    "running": 1,
+    "pending": 0,
+    "vram_free_gb": 12.3,
+    "last_s": null
+  },
+  "memory": {
+    "llm": {
+      "unit": "local-ai-diff-llm.service",
+      "active": false,
+      "current_bytes": null,
+      "max_bytes": null,
+      "swap_current_bytes": null,
+      "swap_max_bytes": null,
+      "description": "local-ai-diff-llm.service"
+    },
+    "runs": <RUNS>,
+    "available_bytes": <N>,
+    "total_bytes": <N>
+  },
+  "live": {},
+  "requests": [],
+  "moe_cache_mib": null
+}
+--- requests
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: None body: false
+19681 GET /slots?model=tiny Connection: close Content-Type: None body: false
+19681 GET /metrics?model=tiny Connection: close Content-Type: None body: false
+19682 GET /system_stats Connection: close Content-Type: None body: false
+19682 GET /queue Connection: close Content-Type: None body: false
+19682 GET /system_stats Connection: close Content-Type: None body: false
+--- stderr

@@ -1,0 +1,10 @@
+case: services/services-up: local-ai test llm
+exit: 0
+--- stdout
+PASS  llm        model=tiny, tokens=600, tok_per_s=91.2, seconds=0.0
+--- requests
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+19681 POST /v1/chat/completions Connection: close Content-Type: application/json body: true
+--- stderr

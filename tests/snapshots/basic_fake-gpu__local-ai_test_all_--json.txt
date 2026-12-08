@@ -1,0 +1,17 @@
+case: basic/fake-gpu: local-ai test all --json
+exit: 1
+--- stdout
+{
+  "ok": false,
+  "results": {
+    "llm": {
+      "ok": false,
+      "error": "not running"
+    },
+    "comfy": {
+      "ok": false,
+      "error": "not running"
+    }
+  }
+}
+--- stderr

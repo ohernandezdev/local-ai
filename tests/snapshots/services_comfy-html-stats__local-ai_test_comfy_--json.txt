@@ -1,0 +1,16 @@
+case: services/comfy-html-stats: local-ai test comfy --json
+exit: 1
+--- stdout
+{
+  "ok": false,
+  "results": {
+    "comfy": {
+      "ok": false,
+      "error": "JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
+    }
+  }
+}
+--- requests
+19682 GET /system_stats Connection: close Content-Type: None body: false
+19682 GET /system_stats Connection: close Content-Type: application/json body: false
+--- stderr

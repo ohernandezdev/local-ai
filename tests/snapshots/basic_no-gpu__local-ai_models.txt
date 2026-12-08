@@ -1,0 +1,23 @@
+case: basic/no-gpu: local-ai models
+exit: 0
+--- stdout
+LLM (local-ai up llm · local-ai load <id>)
+  tiny                           0.0 GB  router down
+  indented                      None GB  router down
+  empty-model                    0.0 GB  router down
+  other                         None GB  router down
+
+ComfyUI pipelines (local-ai up comfy)
+  img      image        Test                     installed
+           true
+  a-much-longer-name video+audio  Ünïcödé model ✓          MISSING FILES
+           python gen.py --prompt '...'
+
+ComfyUI model files
+  checkpoints/
+    a.gguf                                                               0.1 GB
+    b.safetensors                                                        0.0 GB
+  loras/
+    x.pt                                                                 0.0 GB
+    y.ckpt                                                               0.1 GB
+--- stderr

@@ -1,0 +1,8 @@
+case: firecrawl/no-gpu: local-ai up firecrawl
+exit: 1
+--- stdout
+firecrawl: starting (docker compose up -d) ...
+--- stderr
+local-ai: firecrawl failed to start:
+no configuration file provided: not found
+

@@ -1,0 +1,6 @@
+case: basic/no-gpu: local-ai test gpu
+exit: 1
+--- stdout
+FAIL  llm        error=not running
+FAIL  comfy      error=not running
+--- stderr

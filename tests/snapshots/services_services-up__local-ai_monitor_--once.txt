@@ -1,0 +1,38 @@
+case: services/services-up: local-ai monitor --once
+exit: 0
+--- stdout
+ local-ai monitor   <T>   q quit · l logs
+
+SERVICES
+  ● llm        up                 :19681  tiny (loaded)
+  ● comfy      up                 :19682
+
+GPU
+  RTX 5080  util  18%  VRAM [████░░░░░░░░░░░░░░] 3.6/15.9 GB  34°C  45 W  core 2700 MHz  memory 15001 MHz
+
+MEMORY
+  llm cgroup   no RAM cap (run install.sh)
+  system <G> of <G> GiB available
+
+LLM NOW
+  state: idle
+  cached context ready for reuse: 100 tok · [░░░░░░░░░░░░░░░░] 100/4.1K
+  server: 1.2K tok read · 99 generated · 7 decodes · requests in progress 0, queued nan
+
+RECENT REQUESTS (~ = estimated from the log)
+  time       prompt   cache  prefill t/s    gen  gen t/s   total
+  none yet: they show up here as each request finishes
+
+COMFYUI
+  queue: 1 running, 0 pending · last: - · VRAM free 12.3 GB
+
+LOG
+--- requests
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: None body: false
+19681 GET /slots?model=tiny Connection: close Content-Type: None body: false
+19681 GET /metrics?model=tiny Connection: close Content-Type: None body: false
+19682 GET /system_stats Connection: close Content-Type: None body: false
+19682 GET /queue Connection: close Content-Type: None body: false
+19682 GET /system_stats Connection: close Content-Type: None body: false
+--- stderr

@@ -1,0 +1,13 @@
+case: services/comfy-queue-html: local-ai monitor --json
+exit: 1
+--- stdout
+--- requests
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: None body: false
+19681 GET /slots?model=tiny Connection: close Content-Type: None body: false
+19681 GET /metrics?model=tiny Connection: close Content-Type: None body: false
+19682 GET /system_stats Connection: close Content-Type: None body: false
+19682 GET /queue Connection: close Content-Type: None body: false
+19682 GET /system_stats Connection: close Content-Type: None body: false
+--- stderr
+AttributeError: 'str' object has no attribute 'get'

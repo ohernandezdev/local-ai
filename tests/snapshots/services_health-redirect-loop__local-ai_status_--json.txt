@@ -1,0 +1,85 @@
+case: services/health-redirect-loop: local-ai status --json
+exit: 0
+--- stdout
+{
+  "services": {
+    "llm": {
+      "running": true,
+      "url": "http://127.0.0.1:19681",
+      "managed_by": "systemd",
+      "description": "llama.cpp router (llama-server --models-preset)",
+      "unit_active": false,
+      "unmanaged_process": {
+        "pid": <SELF>,
+        "cmd": "<TESTBIN>",
+        "kind": null
+      },
+      "loaded_models": [],
+      "memory": {
+        "unit": "local-ai-diff-llm.service",
+        "active": false,
+        "current_bytes": null,
+        "max_bytes": null,
+        "swap_current_bytes": null,
+        "swap_max_bytes": null,
+        "description": "local-ai-diff-llm.service",
+        "config_max": "38G",
+        "config_swap_max": "2G"
+      }
+    },
+    "comfy": {
+      "running": true,
+      "url": "http://127.0.0.1:19682",
+      "managed_by": "systemd",
+      "description": "ComfyUI (image / video)",
+      "unit_active": false,
+      "unmanaged_process": {
+        "pid": <SELF>,
+        "cmd": "<TESTBIN>",
+        "kind": null
+      }
+    }
+  },
+  "gpu": {
+    "name": "NVIDIA GeForce RTX 5080",
+    "vram_used_mib": 3636,
+    "vram_total_mib": 16303,
+    "temp_c": 34,
+    "power_w": 44.98,
+    "util_pct": 18,
+    "processes": [
+      {
+        "pid": 543267,
+        "process": "strata",
+        "vram_mib": 2868
+      },
+      {
+        "pid": 1987530,
+        "process": "gnome-text-editor",
+        "vram_mib": 16
+      }
+    ]
+  },
+  "memory": {
+    "available_bytes": <N>,
+    "total_bytes": <N>,
+    "min_available_gb": 0.0,
+    "runs": <RUNS>,
+    "llm_processes_outside_service": <PROCS>
+  }
+}
+--- requests
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+19682 GET /system_stats Connection: close Content-Type: None body: false
+19682 GET /s2 Connection: close Content-Type: None body: false
+--- stderr

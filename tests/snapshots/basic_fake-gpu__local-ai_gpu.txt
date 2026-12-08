@@ -1,0 +1,7 @@
+case: basic/fake-gpu: local-ai gpu
+exit: 0
+--- stdout
+NVIDIA GeForce RTX 5080: 3636/16303 MiB VRAM, 34°C, 45 W, 18% util
+  pid 543267   strata               2868 MiB
+  pid 1987530  gnome-text-editor    16 MiB
+--- stderr

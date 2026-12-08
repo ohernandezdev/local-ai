@@ -1,0 +1,84 @@
+case: basic/no-gpu: local-ai models --json
+exit: 0
+--- stdout
+{
+  "llm": [
+    {
+      "id": "tiny",
+      "status": "router down",
+      "file": "<TMP>/home/m.gguf",
+      "size_gb": 0.0
+    },
+    {
+      "id": "indented",
+      "status": "router down",
+      "file": "<TMP>/home/missing.gguf",
+      "size_gb": null
+    },
+    {
+      "id": "empty-model",
+      "status": "router down",
+      "file": "",
+      "size_gb": 0.0
+    },
+    {
+      "id": "other",
+      "status": "router down",
+      "file": null,
+      "size_gb": null
+    }
+  ],
+  "comfy_pipelines": [
+    {
+      "name": "img",
+      "kind": "image",
+      "model": "Test",
+      "run": "true",
+      "files": [
+        "checkpoints/a.gguf"
+      ],
+      "installed": true
+    },
+    {
+      "name": "a-much-longer-name",
+      "kind": "video+audio",
+      "model": "Ünïcödé model ✓",
+      "run": "python gen.py --prompt '...'",
+      "files": [
+        "checkpoints/a.gguf",
+        "missing/x.safetensors"
+      ],
+      "extra": {
+        "nested": [
+          1,
+          2.5,
+          true
+        ]
+      },
+      "installed": false
+    }
+  ],
+  "comfy_files": {
+    "checkpoints": [
+      {
+        "file": "a.gguf",
+        "size_gb": 0.1
+      },
+      {
+        "file": "b.safetensors",
+        "size_gb": 0.0
+      }
+    ],
+    "loras": [
+      {
+        "file": "x.pt",
+        "size_gb": 0.0
+      },
+      {
+        "file": "y.ckpt",
+        "size_gb": 0.1
+      }
+    ]
+  }
+}
+--- stderr

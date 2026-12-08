@@ -13,7 +13,7 @@ local-ai run -- llama-server -m model.gguf   # a model by hand, under the same R
 local-ai down            # free the GPU
 ```
 
-A single Rust binary (no Python needed to run it). Linux with systemd (user units) and an NVIDIA GPU
+A single Rust binary (no Python anywhere: CLI, monitor, bench and tests are Rust). Linux with systemd (user units) and an NVIDIA GPU
 (`nvidia-smi`). Building needs a Rust toolchain (stable, edition 2024: https://rustup.rs).
 
 ## Why
@@ -115,7 +115,8 @@ start any model by hand only through `local-ai run`.
 
 ## Benchmarks behind the preset
 
-`bench/bench.py` measures through the real API (its `llama-server` runs under `local-ai run`) (short decode, 85k-token prefill + decode, a 213k-token needle test).
+`local-ai-bench` (`bench/main.rs`) measures through the real API, its `llama-server` running under `local-ai run`:
+short decode, 85k-token prefill + decode, a 213k-token needle test.
 Results for Inkling 2 Mini on an RTX 5080 16 GB + Ryzen 7 9800X3D + 64 GB RAM are in `docs/RESULTS.md`. Headline:
 **~93 tok/s decode on a short prompt with the 256k context loaded** (~69 tok/s at 85k tokens of depth), ~1600 tok/s
 prefill, needle retrieved at 213k tokens. Mainline llama.cpp
@@ -128,23 +129,25 @@ PC, ~1.5x the decode speed of Strata 0.2.28 + MTP (about 250 and 237 tok/s again
 ## Tests
 
 ```
-cargo test                                  # unit tests: output formats, journal parsing on real llama.cpp lines, render
-cargo build --release
-python3 -m unittest discover -s tests -v    # the CLI end to end ($LOCAL_AI_BIN, default target/release/local-ai)
-cargo clippy -- -D warnings && cargo fmt --check
+cargo test --release                        # everything below except the real-service run
+cargo clippy --all-targets -- -D warnings && cargo fmt --check
+cargo test --release --test e2e_real -- --ignored --nocapture   # by hand: drives the real services (see below)
 ```
 
-They need no GPU and no running service: the binary against a temporary config (a fake `nvidia-smi` on `PATH` where
-GPU output matters), and the monitor's parser (a Rust unit test) against real llama.cpp journal lines.
-
-Two more scripts are run by hand. `tests/diff_python_rust.py` runs the last Python version of the CLI (taken from git)
-and the binary on the same fixtures and fake services, and diffs exit codes and output. `tests/e2e_real.py` drives the
-real services on this machine (load a model, a real completion, the monitor's events, the switch to ComfyUI) and
-puts them back the way it found them. `tests/test_memguard.py` exercises the memory guard on the real mechanisms with a
-systemd user manager: a Python memory hog is OOM-killed inside its `local-ai run` scope while the shell that started
-it survives, a renamed `sleep` called `llama-server` triggers the duplicate refusal, a threshold above the real free
-RAM triggers the RAM refusal, and `install.sh` renders the drop-in in a throwaway `$HOME`. They use test-only unit
-names and their own `$LOCAL_AI_CONFIG`, never load a model and never touch the real service.
+- Unit tests: output formats, the monitor's parser on real llama.cpp journal lines, its rendering, HTTP error wording.
+- `tests/cli.rs`: the binary against a temporary config: usage errors, presets, a fake `nvidia-smi` on `PATH`, which
+  process on a service port may be stopped, and `down`/`up`/`status` against real processes listening on a test port.
+- `tests/memguard.rs`: the memory guard on the real mechanisms with a systemd user manager. A memory hog is
+  OOM-killed inside its `local-ai run` scope while the shell that started it survives; a process named `llama-server`
+  triggers the duplicate refusal; a threshold above the real free RAM triggers the RAM refusal; the bench starts its
+  server inside a capped scope; `install.sh` renders the drop-in in a throwaway `$HOME`. Test-only unit names, their own
+  `$LOCAL_AI_CONFIG`; they never load a model or touch the real service. The helper processes are the test binary itself.
+- `tests/snapshots.rs`: 206 cases (every no-service command on fixture configs, with and without `nvidia-smi`, bad
+  configs, and the service commands against a fake router and ComfyUI: redirects, malformed data, `2>&1` ordering, a
+  closed pipe). Exit code, stdout, stderr and the HTTP requests are compared with `tests/snapshots/`. They are the
+  outputs the original Python CLI gave (checked case by case before it was removed); `UPDATE_SNAPSHOTS=1` rewrites them.
+- `tests/e2e_real.rs` (ignored by default): records `status`, loads a model, a real completion with tok/s, the
+  monitor's `llm_request_done`, the switch to ComfyUI, `down`, then puts the services back the way it found them.
 
 ## License
 

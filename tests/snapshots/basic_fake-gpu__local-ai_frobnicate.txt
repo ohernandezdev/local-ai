@@ -1,0 +1,5 @@
+case: basic/fake-gpu: local-ai frobnicate
+exit: 2
+--- stdout
+--- stderr
+local-ai: unknown command 'frobnicate'. Run: local-ai help

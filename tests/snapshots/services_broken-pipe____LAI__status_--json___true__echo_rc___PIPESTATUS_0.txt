@@ -1,0 +1,12 @@
+case: services/broken-pipe: "$LAI" status --json | true; echo rc=${PIPESTATUS[0]}
+exit: 0
+--- stdout
+rc=120
+--- requests
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+19682 GET /system_stats Connection: close Content-Type: None body: false
+--- stderr
+Exception ignored while flushing sys.stdout:
+BrokenPipeError: [Errno 32] Broken pipe

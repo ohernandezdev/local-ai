@@ -1,0 +1,14 @@
+case: services/services-up: local-ai models
+exit: 0
+--- stdout
+LLM (local-ai up llm · local-ai load <id>)
+  tiny                           0.0 GB  loaded
+  other                         None GB  unloaded
+
+ComfyUI pipelines (local-ai up comfy)
+
+ComfyUI model files
+--- requests
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+--- stderr

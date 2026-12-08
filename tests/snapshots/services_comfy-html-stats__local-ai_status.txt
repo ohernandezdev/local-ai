@@ -1,0 +1,16 @@
+case: services/comfy-html-stats: local-ai status
+exit: 0
+--- stdout
+● llm        up    http://127.0.0.1:19681  loaded: none (loads on first request)  [unmanaged pid <SELF>]
+                   no RAM cap (run install.sh)  (config says 38G + swap 2G: re-run install.sh)
+● comfy      up    http://127.0.0.1:19682  [unmanaged pid <SELF>]
+
+RAM <G> GiB available of <G> GiB (a model needs 0 GiB to start)
+
+GPU NVIDIA GeForce RTX 5080: 3636/16303 MiB VRAM, 34°C, 45 W, 18% util
+--- requests
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+19682 GET /system_stats Connection: close Content-Type: None body: false
+--- stderr

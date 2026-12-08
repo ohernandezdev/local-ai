@@ -1,0 +1,7 @@
+case: services/broken-pipe: "$LAI" help | true; echo rc=${PIPESTATUS[0]}
+exit: 0
+--- stdout
+rc=120
+--- stderr
+Exception ignored while flushing sys.stdout:
+BrokenPipeError: [Errno 32] Broken pipe

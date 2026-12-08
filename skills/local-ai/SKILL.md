@@ -35,7 +35,7 @@ local-ai up comfy                       # then run a pipeline command from `loca
 local-ai test --json                    # end-to-end check of whatever is running
 local-ai monitor --watch                # NDJSON: state changes, model loads, each finished request
 local-ai down                           # free the GPU
-local-ai run -- llama-server -m M.gguf --port 8099   # a model by hand, capped (bench/bench.py does it for you)
+local-ai run -- llama-server -m M.gguf --port 8099   # a model by hand, capped (local-ai-bench does it for you)
 ```
 
 If a command fails, `local-ai logs <service>` shows why; report the error line instead of retrying blindly.

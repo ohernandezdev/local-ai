@@ -1,0 +1,5 @@
+case: firecrawl/no-gpu: local-ai load
+exit: 2
+--- stdout
+--- stderr
+local-ai: usage: local-ai load <model>   (see: local-ai models)

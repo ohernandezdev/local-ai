@@ -1,0 +1,19 @@
+case: firecrawl/no-gpu: local-ai monitor --once
+exit: 0
+--- stdout
+ local-ai monitor   <T>   q quit · l logs
+
+SERVICES
+  ○ llm        down               :18999
+  ○ comfy      down               :18998
+  ○ firecrawl  down               :18997
+
+GPU
+  nvidia-smi not available
+
+MEMORY
+  llm cgroup   no RAM cap (run install.sh)
+  system <G> of <G> GiB available
+
+LOG
+--- stderr

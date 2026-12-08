@@ -1,0 +1,17 @@
+case: services/http-500-on-load: "$LAI" load other --force 2>&1 | cat
+exit: 0
+--- stdout
+local-ai: HTTP 500 from http://127.0.0.1:19681/models/load: boom
+llm: unloaded tiny
+llm: loading other ...
+--- requests
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+19681 POST /models/unload Connection: close Content-Type: application/json body: true
+19681 GET /health Connection: close Content-Type: None body: false
+19681 GET /models Connection: close Content-Type: application/json body: false
+19681 POST /models/load Connection: close Content-Type: application/json body: true
+--- stderr

@@ -1,0 +1,12 @@
+case: firecrawl/fake-gpu: local-ai status
+exit: 0
+--- stdout
+○ llm        down  http://127.0.0.1:18999
+                   no RAM cap (run install.sh)  (config says 20g + swap infinity: re-run install.sh)
+○ comfy      down  http://127.0.0.1:18998
+○ firecrawl  down  http://127.0.0.1:18997
+
+RAM <G> GiB available of <G> GiB (a model needs 0.5 GiB to start)
+
+GPU NVIDIA GeForce RTX 5080: 3636/16303 MiB VRAM, 34°C, 45 W, 18% util
+--- stderr

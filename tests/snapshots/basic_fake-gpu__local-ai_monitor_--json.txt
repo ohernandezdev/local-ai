@@ -1,0 +1,48 @@
+case: basic/fake-gpu: local-ai monitor --json
+exit: 0
+--- stdout
+{
+  "time": "<T>",
+  "services": {
+    "llm": {
+      "state": "inactive",
+      "healthy": false,
+      "uptime_s": null
+    },
+    "comfy": {
+      "state": "inactive",
+      "healthy": false,
+      "uptime_s": null
+    }
+  },
+  "gpu": {
+    "name": "RTX 5080",
+    "util": 18,
+    "used": 3636,
+    "total": 16303,
+    "temp": 34,
+    "power": 44.98,
+    "sm": 2700,
+    "mem": 15001
+  },
+  "llm": null,
+  "comfy": null,
+  "memory": {
+    "llm": {
+      "unit": "local-ai-diff-llm.service",
+      "active": false,
+      "current_bytes": null,
+      "max_bytes": null,
+      "swap_current_bytes": null,
+      "swap_max_bytes": null,
+      "description": "local-ai-diff-llm.service"
+    },
+    "runs": <RUNS>,
+    "available_bytes": <N>,
+    "total_bytes": <N>
+  },
+  "live": {},
+  "requests": [],
+  "moe_cache_mib": null
+}
+--- stderr

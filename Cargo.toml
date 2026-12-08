@@ -10,6 +10,11 @@ publish = false
 name = "local-ai"
 path = "src/main.rs"
 
+# Server-level llama.cpp benchmark (bench/README.md); not linked by install.sh.
+[[bin]]
+name = "local-ai-bench"
+path = "bench/main.rs"
+
 [dependencies]
 libc = "0.2"
 ratatui = "0.30"

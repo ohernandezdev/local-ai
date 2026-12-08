@@ -1,0 +1,5 @@
+case: basic/no-gpu: local-ai test
+exit: 1
+--- stdout
+--- stderr
+local-ai: nothing is running; start something with: local-ai up [llm|comfy|firecrawl]
