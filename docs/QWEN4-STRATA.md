@@ -52,3 +52,37 @@ above are a check that the new engine did not break anything.
 - DFlash2's draft vocabulary follows the system language (here `es`, so `draft_vocab_latin.bin`).
 - The 0.2.29 release notes say DFlash2 can be a little slower than MTP on free-form chat for Strata's own Compact,
   Balanced and Ultra builds. On these two GGUF builds it was faster on all three prompt types.
+
+## Third model: Qwen4-35B-A3B-Cyber (2026-12-08)
+[sergiogmn/Qwen4-35B-A3B-Cyber](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber) is Qwen4-35B-A3B with refusals
+removed for security work (red team, exploit reproduction, CTI). Its Q4_K_M GGUF (32.9 GB, sha256 checked against the
+repo's SHA256SUMS) runs on the same Strata 0.2.29 + DFlash2 setup as a third id, `qwen4-35b-a3b-cyber`.
+
+Strata takes any Qwen4-35B-A3B GGUF fine-tune after a one-time conversion with its own tools (~2 min, CPU):
+1. `tools/qwen4_split_gguf.py --gguf <file> --out strata-prep/trunk40-Q4_K_M.gguf` writes a trunk-only view with the
+   merged tensors split.
+2. `tools/iq_pack.py --gguf <trunk> --out strata-prep/pack-Q4_K_M --compat-bf16` writes the pack and the tokenizer.
+3. The run config is the abliterated one with the paths swapped. `--ple-gguf` names the original file (it holds the
+   per-layer embedding table). `model_name` stays `qwen4-35b-a3b-ud-q4_k_xl`, a GGUF build name Strata knows.
+4. `<model dir>/dflash2` links to the base model's DFlash2 pack. Without it serve falls back to the MTP drafter
+   ("the DFlash2 drafter isn't downloaded yet").
+
+Measured against SC117's abliterated build, both on Strata 0.2.29 + DFlash2 with the production config:
+
+| | SC117 abliterated UD-Q4_K_M | Cyber Q4_K_M |
+|---|---|---|
+| Refusals, 15 legal but uncomfortable prompts (read one by one) | 0/15 | 0/15 |
+| GSM8K 50 / HumanEval+ 40 (temp 1.0, effort high) | 48/50, 36/40 | 48/50, 36/40 |
+| Decode through the live service | ~215-237 tok/s | ~284 tok/s (3000 tokens, effort off) |
+
+Cyber on the model card's own cyber benchmarks (greedy, effort low; CTIBench = the first 250 MCQ and first 100 RCM rows):
+
+| Benchmark | Here | Model card |
+|---|---|---|
+| CyberMetric-500 | 96.4% (482/500) | 90.8% |
+| CTIBench MCQ-250 | 74.4% (186/250) | 74.8% |
+| CTIBench CVE->CWE-100 | 69% (69/100) | 70% |
+
+- For general and uncensored use the two builds tie. Cyber is the one to pick for security tasks; it was not compared
+  with SC117 on the cyber benchmarks (that run was stopped).
+- RAM: ~37.5 GB of the service's 38 GB cap once loaded (the Q4_K_M file is larger than SC117's). Image input works.
