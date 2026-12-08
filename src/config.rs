@@ -11,13 +11,16 @@ pub const GIB: f64 = 1073741824.0;
 pub const OOM_SCORE_ADJ: i32 = 800;
 pub const RUN_PREFIX: &str = "local-ai-run-";
 pub const GUARD_EXIT: i32 = 3;
-/// Process names (comm or argv[0]) that hold an LLM. strata-host is the name Strata's engine runs under.
-pub const LLM_PROCESS_NAMES: [&str; 5] = [
+/// Process names (comm or argv[0]) that hold an LLM. strata-host is the name Strata's engine runs under; basalt is
+/// Basalt's engine (`basalt --serve`, started by `basalt serve`) and basalt-vision its image encoder.
+pub const LLM_PROCESS_NAMES: [&str; 7] = [
     "llama-server",
     "strata",
     "strata-host",
     "strata-vision",
     "strata-q4-lite",
+    "basalt",
+    "basalt-vision",
 ];
 
 #[derive(Clone, Debug)]

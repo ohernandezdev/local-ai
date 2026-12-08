@@ -72,7 +72,7 @@ that something can be your terminal or IDE. The rule: **one LLM at a time, alway
 | Layer | What it does | Default |
 |---|---|---|
 | Cap | The LLM service and everything it starts (llama.cpp router children, Strata engines) share one cgroup with `MemoryMax`, `MemorySwapMax` and `OOMScoreAdjust=800`; `local-ai run` gives a manual command its own transient scope with the same caps. Past the cap the kernel kills a process **in that cgroup only**. `--force` never lifts it. | `memory_max = "38G"`, `memory_swap_max = "2G"` |
-| One LLM | `up llm`, `load` and `run` refuse to start a model while a `llama-server`, `strata`, `strata-host` or `strata-vision` of yours runs outside the service, in any cgroup. `run` also refuses while the service itself has a model loaded. The refusal names each PID, its cgroup or workspace, and the command that stops it. | always on |
+| One LLM | `up llm`, `load` and `run` refuse to start a model while a `llama-server`, `strata`, `strata-host`, `strata-vision`, `basalt` or `basalt-vision` of yours runs outside the service, in any cgroup. `run` also refuses while the service itself has a model loaded. The refusal names each PID, its cgroup or workspace, and the command that stops it. | always on |
 | Free RAM | The same commands refuse when `MemAvailable` is below the threshold, showing the numbers and the top three RAM users. | `min_available_gb = 40` (GiB; `0` turns it off) |
 
 `status` and `monitor` show the LLM cgroup's RAM against its cap, each `local-ai run` scope, LLMs running outside
@@ -126,6 +126,9 @@ managed 61.5 tok/s at 32k on the same box; the Unsloth build's banded flash atte
 `docs/QWEN4-STRATA.md`: Qwen4-35B-A3B (and an abliterated build) on Strata 0.2.29 with the DFlash2 drafter on the same
 PC, ~1.5x the decode speed of Strata 0.2.28 + MTP (about 250 and 237 tok/s against 167 and 151, measured back to back).
 It also covers serving a third build, sergiogmn's Qwen4-35B-A3B-Cyber, after converting its GGUF with Strata's own tools.
+
+`docs/BASALT.md`: the same model on [Basalt](https://github.com/jesdga95/basalt) 0.7.1 with its NVFP4 pack, against
+production Strata: +8 to +13% decode at temperature 1.0, 2.3x prefill, ~8 GB less RAM.
 
 ## Tests
 

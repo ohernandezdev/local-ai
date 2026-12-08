@@ -39,7 +39,7 @@ MEMORY GUARD
   - the service runs under [llm] memory_max / memory_swap_max (systemd drop-in rendered by install.sh), and
     `local-ai run` puts a manual command under the same caps; the kernel kills only that cgroup past the cap.
   - `up llm`, `load` and `run` refuse to start a model while another LLM process (llama-server, strata,
-    strata-host) runs outside the service, or while MemAvailable is below min_available_gb. The refusal names
+    strata-host, basalt) runs outside the service, or while MemAvailable is below min_available_gb. The refusal names
     the process and how to stop it. --force starts anyway with a warning; the cap still applies.
 
 CONFIG

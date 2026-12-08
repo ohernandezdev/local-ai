@@ -15,10 +15,12 @@ description: Start, stop, switch and inspect the local AI services on this machi
 - Leave the machine as you found it: restore the state from that first `status --json` when your task is done.
 - The router loads a model on first request; `local-ai load <model>` loads it ahead of time. Model ids come from
   `local-ai models`.
-- RAM is the other shared resource: one LLM at a time, always under a cap. Never start `llama-server`, `strata` or a
+- RAM is the other shared resource: one LLM at a time, always under a cap. Never start `llama-server`, `strata`, `basalt` or a
   benchmark that loads a model straight from your shell: a model outside a cap lives in your terminal's cgroup, and
   if it exhausts RAM systemd-oomd kills that whole cgroup, which is the user's IDE and every agent in it. Use
   `local-ai run -- <command>` (its own systemd scope with the service's RAM cap; past it only that command dies).
+- To stop a model you started that way, stop its scope (`systemctl --user stop local-ai-run-...scope`, named in
+  `local-ai status`). Do not `pkill -f` part of its command line: the pattern also matches the shell that runs pkill.
 - `up llm`, `load` and `run` refuse (exit 3) while another LLM process runs or free RAM is below `min_available_gb`.
   The message names the process and the command that stops it. Do not stop a process you did not start, and do not
   add `--force` on your own: report the refusal to the user. `local-ai status --json` shows `memory` (RAM available,
