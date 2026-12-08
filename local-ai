@@ -392,6 +392,8 @@ def llm_processes():
                 continue
         except OSError:
             continue
+        if re.search(rb"State:\s+[ZX]", proc_read(pid, "status") or b"State: X"):
+            continue                         # a zombie holds no memory
         comm = (proc_read(pid, "comm") or b"").decode(errors="replace").strip()
         argv = [a.decode(errors="replace") for a in (proc_read(pid, "cmdline") or b"").split(b"\0") if a]
         name = comm if comm in LLM_PROCESS_NAMES else Path(argv[0]).name if argv else ""

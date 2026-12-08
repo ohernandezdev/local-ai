@@ -91,12 +91,17 @@ class MemGuardTest(unittest.TestCase):
     def fake_llama_server(self):
         """A renamed sleep: its process name is llama-server, owned by this user, in this test's cgroup."""
         fake = self.dir / "llama-server"
-        shutil.copy(shutil.which("sleep"), fake)
+        # uutils coreutils (Ubuntu 25.10+) is one multicall binary that picks its program from the file name, so a
+        # copy named llama-server would not sleep; the GNU build stays available as gnusleep
+        shutil.copy(shutil.which("gnusleep") or shutil.which("sleep"), fake)
         p = subprocess.Popen([str(fake), "300"], start_new_session=True)
         self.procs.append(p)
         for _ in range(50):
             if Path(f"/proc/{p.pid}/comm").read_text().strip() == "llama-server":
-                return p.pid
+                time.sleep(0.2)
+                self.assertIsNone(p.poll(), "fake llama-server exited")
+                self.assertNotIn(b"State:\tZ", Path(f"/proc/{p.pid}/status").read_bytes())
+                return p
             time.sleep(0.05)
         self.fail("fake llama-server did not start")
 
@@ -138,7 +143,8 @@ class MemGuardTest(unittest.TestCase):
     # ---- one LLM at a time ----
 
     def test_duplicate_llm_is_refused_and_force_overrides(self):
-        pid = self.fake_llama_server()
+        fake = self.fake_llama_server()
+        pid = fake.pid
         for args in (["run", "--", "true"], ["up", "llm"], ["load", "tiny"]):
             r = self.cli(*args)
             self.assertEqual(r.returncode, 3, f"{args}: {r.stderr}")
@@ -156,6 +162,15 @@ class MemGuardTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         status = json.loads(self.cli("status", "--json").stdout)
         self.assertIn(pid, [p["pid"] for p in status["memory"]["llm_processes_outside_service"]])
+        self.assertIsNone(fake.poll(), "the guard must never stop the other LLM itself")
+
+    def test_a_dead_llm_process_is_not_a_duplicate(self):
+        fake = self.fake_llama_server()
+        fake.send_signal(signal.SIGKILL)
+        time.sleep(0.2)                                       # not reaped yet: a zombie named llama-server
+        self.assertIn(b"State:\tZ", Path(f"/proc/{fake.pid}/status").read_bytes())
+        r = self.cli("run", "--", "true")
+        self.assertNotIn(f"pid {fake.pid}", r.stderr)
 
     def test_processes_of_the_service_itself_are_not_duplicates(self):
         fake = self.dir / "llama-server"
