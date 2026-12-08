@@ -23,6 +23,10 @@ ROOT = Path(__file__).resolve().parent.parent
 CLI = ROOT / "local-ai"
 GIB = 1024 ** 3
 UNIT = "local-ai-test-memguard-llm"          # never the real local-ai-llm.service
+# uutils coreutils (Ubuntu 25.10+) is one multicall binary that picks its program from the file name, so a copy named
+# llama-server would not sleep; the GNU build stays available as gnusleep. Resolved at import: another test module
+# may replace shutil.which while the suite runs.
+SLEEP = shutil.which("gnusleep") or shutil.which("sleep")
 HOG = """\
 import sys, time
 print(open("/proc/self/cgroup").read().strip(), flush=True)
@@ -91,9 +95,7 @@ class MemGuardTest(unittest.TestCase):
     def fake_llama_server(self):
         """A renamed sleep: its process name is llama-server, owned by this user, in this test's cgroup."""
         fake = self.dir / "llama-server"
-        # uutils coreutils (Ubuntu 25.10+) is one multicall binary that picks its program from the file name, so a
-        # copy named llama-server would not sleep; the GNU build stays available as gnusleep
-        shutil.copy(shutil.which("gnusleep") or shutil.which("sleep"), fake)
+        shutil.copy(SLEEP, fake)
         p = subprocess.Popen([str(fake), "300"], start_new_session=True)
         self.procs.append(p)
         for _ in range(50):
