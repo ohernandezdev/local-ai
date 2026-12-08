@@ -21,11 +21,11 @@ Scope grew mid-task: PR #3 (memory guard, `local-ai run`, exit 3) merged into ma
 - bench/bench.py stays Python but must call the binary for `run` (it called `python local-ai run`).
 
 ## Tasks
-1. [x] Cargo crate: py-compat helpers, config, http, sys/proc, commands, memory guard, run, monitor (journal,
+1. [x] Cargo crate: text/number formatting, config, http, sys/proc, commands, memory guard, run, monitor (journal,
        snapshot, frame_lines, watch, TUI).
 2. [x] Rust unit tests: every test_monitor.py case with the same journal lines.
 3. [x] tests/test_cli.py + tests/test_memguard.py run the binary from `LOCAL_AI_BIN` (default target/release/local-ai).
-4. [x] Differential script tests/diff_python_rust.sh (Python taken from git at the pre-port commit): help, status,
+4. [x] Differential script tests/diff_python_rust.py (Python taken from git at the pre-port commit): help, status,
        models, gpu (fake + missing nvidia-smi), bad usage, monitor --once/--json with services down.
 5. [x] install.sh: cargo build --release, link binary, read config via hidden subcommand, no Python check.
 6. [x] Real E2E (tests/e2e_real.py): status → up llm → load → test llm → monitor --watch (llm_request_done) →
