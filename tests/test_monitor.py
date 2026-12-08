@@ -1,5 +1,6 @@
 """Monitor parsing tests with real llama.cpp router journal lines (Inkling 2 Mini, Unsloth b12776)."""
 import sys
+import types
 import unittest
 from pathlib import Path
 
@@ -86,6 +87,21 @@ class RenderTest(unittest.TestCase):
     def test_big_log_mode(self):
         rows = mon.frame_lines(self.snapshot(), 120, 30, True)
         self.assertEqual(rows[-1][0].strip(), "b")
+
+
+class GpuParseTest(unittest.TestCase):
+    """nvidia-smi output parsing: newer drivers (e.g. 620.x) report some fields with decimals."""
+
+    def test_decimal_fields_are_accepted(self):
+        out = "NVIDIA GeForce RTX 5070, 5, 956.0, 12227, 35.97, 27.00, 2520, 14001"
+        real = mon.subprocess.run
+        mon.subprocess.run = lambda *a, **kw: types.SimpleNamespace(stdout=out)
+        try:
+            g = mon.gpu()
+        finally:
+            mon.subprocess.run = real
+        self.assertEqual(g, {"name": "RTX 5070", "util": 5, "used": 956, "total": 12227, "temp": 36,
+                             "power": 27.0, "sm": 2520, "mem": 14001})
 
 
 if __name__ == "__main__":

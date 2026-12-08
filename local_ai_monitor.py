@@ -166,8 +166,9 @@ def gpu():
         q = subprocess.run(["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,"
                             "power.draw,clocks.sm,clocks.mem", "--format=csv,noheader,nounits"],
                            capture_output=True, text=True, timeout=3).stdout.strip().split(", ")
-        return {"name": q[0].replace("NVIDIA GeForce ", ""), "util": int(q[1]), "used": int(q[2]), "total": int(q[3]),
-                "temp": int(q[4]), "power": float(q[5]), "sm": int(q[6]), "mem": int(q[7])}
+        num = lambda x: int(round(float(x)))  # newer drivers report e.g. temperature as "35.97"
+        return {"name": q[0].replace("NVIDIA GeForce ", ""), "util": num(q[1]), "used": num(q[2]), "total": num(q[3]),
+                "temp": num(q[4]), "power": float(q[5]), "sm": num(q[6]), "mem": num(q[7])}
     except Exception:
         return None
 

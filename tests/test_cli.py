@@ -10,6 +10,7 @@ import sys
 import tempfile
 import textwrap
 import time
+import types
 import unittest
 from pathlib import Path
 
@@ -119,6 +120,21 @@ def load_cli(config):
             del os.environ["LOCAL_AI_CONFIG"]
         else:
             os.environ["LOCAL_AI_CONFIG"] = old
+
+
+class GpuInfoParseTest(unittest.TestCase):
+    """nvidia-smi output parsing: newer drivers (e.g. 620.x) report some fields with decimals."""
+
+    def test_decimal_fields_are_accepted(self):
+        cli = load_cli(Path(tempfile.mkdtemp()) / "missing.toml")
+        out = {"--query-gpu": "NVIDIA GeForce RTX 5070, 956, 12227, 35.97, 27.00, 5",
+               "--query-compute-apps": "4242, /usr/bin/llama-server, 10470.0"}
+        cli.shutil.which = lambda name: "/usr/bin/nvidia-smi"
+        cli.run = lambda cmd, **kw: types.SimpleNamespace(
+            stdout=next(v for k, v in out.items() if cmd[1].startswith(k)))
+        g = cli.gpu_info()
+        self.assertEqual((g["vram_used_mib"], g["vram_total_mib"], g["temp_c"], g["util_pct"]), (956, 12227, 36, 5))
+        self.assertEqual(g["processes"], [{"pid": 4242, "process": "llama-server", "vram_mib": 10470}])
 
 
 class PortOwnerDecisionTest(unittest.TestCase):

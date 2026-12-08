@@ -67,8 +67,8 @@ def main():
             except Exception:
                 pass
             time.sleep(1)
-        res["vram_mib"] = int(subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]).split()[0])
+        res["vram_mib"] = int(round(float(subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]).split()[0])))
         if res["vram_mib"] < 8000:
             res["error"] = "model not on GPU (CUDA backend missing?)"; print(json.dumps(res)); sys.exit(1)
         props = json.load(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/props", timeout=5))
@@ -96,9 +96,11 @@ def main():
     except Exception as e:
         res["error"] = f"{type(e).__name__}: {e}"[:200]
     finally:
-        os.killpg(p.pid, signal.SIGTERM)
-        try:
+        try:  # the server may already have exited (bad flag, OOM): still print the result line
+            os.killpg(p.pid, signal.SIGTERM)
             p.wait(30)
+        except ProcessLookupError:
+            pass
         except subprocess.TimeoutExpired:
             os.killpg(p.pid, signal.SIGKILL)
     print(json.dumps(res), flush=True)

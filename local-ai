@@ -218,12 +218,13 @@ def gpu_info():
              "--format=csv,noheader,nounits"]).stdout.strip().split(", ")
     procs = run(["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory",
                  "--format=csv,noheader,nounits"]).stdout.strip()
+    num = lambda x: int(round(float(x)))  # newer drivers report e.g. temperature as "35.97"
     plist = []
     for line in filter(None, procs.splitlines()):
         pid, name, mem = [x.strip() for x in line.split(",")]
-        plist.append({"pid": int(pid), "process": Path(name).name, "vram_mib": int(mem)})
-    return {"name": q[0], "vram_used_mib": int(q[1]), "vram_total_mib": int(q[2]), "temp_c": int(q[3]),
-            "power_w": float(q[4]), "util_pct": int(q[5]), "processes": plist}
+        plist.append({"pid": int(pid), "process": Path(name).name, "vram_mib": num(mem)})
+    return {"name": q[0], "vram_used_mib": num(q[1]), "vram_total_mib": num(q[2]), "temp_c": num(q[3]),
+            "power_w": float(q[4]), "util_pct": num(q[5]), "processes": plist}
 
 
 def llm_models():
