@@ -1,10 +1,6 @@
 case: services/http-500-on-load: "$LAI" load other --force 2>&1 | cat
 exit: 0
 --- stdout
-local-ai: WARNING (--force): load other although another LLM is already running (one LLM at a time):
-  pid 1376690  llama-server  <G> GiB RSS  cgroup local-ai-llm.service  cwd /home/omar
-    stop it: kill 1376690
-local-ai: the RAM cap still applies (memory_max = 38G, memory_swap_max = 2G)
 local-ai: HTTP 500 from http://127.0.0.1:19681/models/load: boom
 llm: unloaded tiny
 llm: loading other ...

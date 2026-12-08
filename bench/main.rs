@@ -74,7 +74,10 @@ fn get(path: &str, timeout: f64) -> Result<(u16, Vec<u8>), String> {
         .map_err(|e| format!("URLError: {e}"))?;
     let status = res.status().as_u16();
     let mut body = Vec::new();
-    res.into_body().into_reader().read_to_end(&mut body).map_err(|e| format!("OSError: {e}"))?;
+    res.into_body()
+        .into_reader()
+        .read_to_end(&mut body)
+        .map_err(|e| format!("OSError: {e}"))?;
     Ok((status, body))
 }
 
@@ -89,9 +92,16 @@ fn post(body: Value) -> Result<Value, String> {
         .map_err(|e| format!("URLError: {e}"))?;
     let status = res.status();
     let mut raw = Vec::new();
-    res.into_body().into_reader().read_to_end(&mut raw).map_err(|e| format!("OSError: {e}"))?;
+    res.into_body()
+        .into_reader()
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("OSError: {e}"))?;
     if !status.is_success() {
-        return Err(format!("HTTPError: HTTP Error {}: {}", status.as_u16(), status.canonical_reason().unwrap_or("")));
+        return Err(format!(
+            "HTTPError: HTTP Error {}: {}",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("")
+        ));
     }
     serde_json::from_slice(&raw).map_err(|e| format!("JSONDecodeError: {e}"))
 }
@@ -113,7 +123,9 @@ fn filler(n_lines: usize, needle_at: Option<usize>) -> String {
 }
 
 fn num(v: &Value, k: &str) -> Result<f64, String> {
-    v.get(k).and_then(Value::as_f64).ok_or_else(|| format!("KeyError: '{k}'"))
+    v.get(k)
+        .and_then(Value::as_f64)
+        .ok_or_else(|| format!("KeyError: '{k}'"))
 }
 
 struct Args {
@@ -143,7 +155,9 @@ fn parse() -> Args {
         let a = argv[i].as_str();
         let value = |i: &mut usize| -> String {
             *i += 1;
-            argv.get(*i).cloned().unwrap_or_else(|| usage(&format!("argument {a}: expected one argument")))
+            argv.get(*i)
+                .cloned()
+                .unwrap_or_else(|| usage(&format!("argument {a}: expected one argument")))
         };
         match a {
             "--bin" => bin = Some(value(&mut i)),
@@ -156,16 +170,31 @@ fn parse() -> Args {
         }
         i += 1;
     }
-    let extra: Vec<String> = argv[i.min(argv.len())..].iter().filter(|x| *x != "--").cloned().collect();
+    let extra: Vec<String> = argv[i.min(argv.len())..]
+        .iter()
+        .filter(|x| *x != "--")
+        .cloned()
+        .collect();
     let missing: Vec<&str> = [("--bin", &bin), ("--model", &model), ("--label", &label)]
         .iter()
         .filter(|(_, v)| v.is_none())
         .map(|(n, _)| *n)
         .collect();
     if !missing.is_empty() {
-        usage(&format!("the following arguments are required: {}", missing.join(", ")));
+        usage(&format!(
+            "the following arguments are required: {}",
+            missing.join(", ")
+        ));
     }
-    Args { bin: bin.unwrap(), model: model.unwrap(), label: label.unwrap(), libs, tests, force, extra }
+    Args {
+        bin: bin.unwrap(),
+        model: model.unwrap(),
+        label: label.unwrap(),
+        libs,
+        tests,
+        force,
+        extra,
+    }
 }
 
 fn main() {
@@ -181,23 +210,40 @@ fn main() {
         print_line(&res);
         std::process::exit(1);
     }
-    let ld = [a.bin.clone(), a.libs.clone(), std::env::var("LD_LIBRARY_PATH").unwrap_or_default()]
-        .into_iter()
-        .filter(|x| !x.is_empty())
-        .collect::<Vec<_>>()
-        .join(":");
+    let ld = [
+        a.bin.clone(),
+        a.libs.clone(),
+        std::env::var("LD_LIBRARY_PATH").unwrap_or_default(),
+    ]
+    .into_iter()
+    .filter(|x| !x.is_empty())
+    .collect::<Vec<_>>()
+    .join(":");
     let mut cmd: Vec<String> = vec![local_ai(), "run".into()];
     if a.force {
         cmd.push("--force".into());
     }
     cmd.push("--".into());
-    cmd.extend(
-        [
-            format!("{}/llama-server", a.bin), "-m".into(), a.model.clone(), "--host".into(), "127.0.0.1".into(),
-            "--port".into(), PORT.to_string(), "--jinja".into(), "-np".into(), "1".into(), "--temp".into(), "1.0".into(),
-            "--top-p".into(), "1.0".into(), "--top-k".into(), "0".into(), "--min-p".into(), "0.0".into(),
-        ],
-    );
+    cmd.extend([
+        format!("{}/llama-server", a.bin),
+        "-m".into(),
+        a.model.clone(),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        PORT.to_string(),
+        "--jinja".into(),
+        "-np".into(),
+        "1".into(),
+        "--temp".into(),
+        "1.0".into(),
+        "--top-p".into(),
+        "1.0".into(),
+        "--top-k".into(),
+        "0".into(),
+        "--min-p".into(),
+        "0.0".into(),
+    ]);
     cmd.extend(a.extra.iter().cloned());
     let mut p = Command::new(&cmd[0])
         .args(&cmd[1..])
@@ -230,11 +276,18 @@ fn main() {
     };
     for _ in 0..240 {
         if let Ok(Some(st)) = p.try_wait() {
-            let msg = if st.code() == Some(3) { "refused by local-ai run (see the log)" } else { "load failed" };
+            let msg = if st.code() == Some(3) {
+                "refused by local-ai run (see the log)"
+            } else {
+                "load failed"
+            };
             fail(&mut res, &mut p, msg);
         }
         if let Ok((_, body)) = get("/health", 2.0)
-            && serde_json::from_slice::<Value>(&body).ok().and_then(|v| v.get("status").cloned()) == Some(json!("ok"))
+            && serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|v| v.get("status").cloned())
+                == Some(json!("ok"))
         {
             break;
         }
@@ -245,42 +298,81 @@ fn main() {
             .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
             .output()
             .map_err(|e| format!("FileNotFoundError: {e}"))?;
-        let first = String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap_or("").to_string();
-        let vram = text::round_int(first.parse::<f64>().map_err(|_| format!("ValueError: could not convert string to float: '{first}'"))?);
+        let first = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let vram =
+            text::round_int(first.parse::<f64>().map_err(|_| {
+                format!("ValueError: could not convert string to float: '{first}'")
+            })?);
         res.insert("vram_mib".into(), json!(vram));
         if vram < 8000 {
             return Ok(Some("model not on GPU (CUDA backend missing?)"));
         }
         let (_, props) = get("/props", 5.0)?;
-        let base = std::path::Path::new(&a.model).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let props: Value = serde_json::from_slice(&props).map_err(|e| format!("JSONDecodeError: {e}"))?;
+        let base = std::path::Path::new(&a.model)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let props: Value =
+            serde_json::from_slice(&props).map_err(|e| format!("JSONDecodeError: {e}"))?;
         if !props.to_string().contains(&base) {
             return Ok(Some("server on port is not serving the requested model"));
         }
         let tests: Vec<&str> = a.tests.split(',').collect();
         if tests.contains(&"short") {
             post(json!({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 16}))?; // warm-up
-            let r = post(json!({"messages": [{"role": "user", "content": "Write a detailed 600-word essay about the history of the printing press."}],
-                                "max_tokens": 512, "ignore_eos": true}))?;
+            let r = post(
+                json!({"messages": [{"role": "user", "content": "Write a detailed 600-word essay about the history of the printing press."}],
+                                "max_tokens": 512, "ignore_eos": true}),
+            )?;
             let t = r.get("timings").cloned().unwrap_or_default();
-            res.insert("short_tg".into(), text::float_value(text::round_to(num(&t, "predicted_per_second")?, 1)));
+            res.insert(
+                "short_tg".into(),
+                text::float_value(text::round_to(num(&t, "predicted_per_second")?, 1)),
+            );
         }
         if tests.contains(&"deep") {
-            let r = post(json!({"messages": [{"role": "user", "content": filler(4300, None) + "\n\nIn two sentences, what kind of data is listed above?"}],
-                                "max_tokens": 256, "ignore_eos": true}))?;
+            let r = post(
+                json!({"messages": [{"role": "user", "content": filler(4300, None) + "\n\nIn two sentences, what kind of data is listed above?"}],
+                                "max_tokens": 256, "ignore_eos": true}),
+            )?;
             let t = r.get("timings").cloned().unwrap_or_default();
-            res.insert("deep_prompt_tok".into(), t.get("prompt_n").cloned().unwrap_or(Value::Null));
-            res.insert("deep_pp".into(), json!(text::round_int(num(&t, "prompt_per_second")?)));
-            res.insert("deep_tg".into(), text::float_value(text::round_to(num(&t, "predicted_per_second")?, 1)));
+            res.insert(
+                "deep_prompt_tok".into(),
+                t.get("prompt_n").cloned().unwrap_or(Value::Null),
+            );
+            res.insert(
+                "deep_pp".into(),
+                json!(text::round_int(num(&t, "prompt_per_second")?)),
+            );
+            res.insert(
+                "deep_tg".into(),
+                text::float_value(text::round_to(num(&t, "predicted_per_second")?, 1)),
+            );
         }
         if tests.contains(&"needle") {
-            let r = post(json!({"messages": [{"role": "user", "content": filler(10700, Some(3900)) +
+            let r = post(
+                json!({"messages": [{"role": "user", "content": filler(10700, Some(3900)) +
                                     "\n\nWhat is the secret vault code mentioned in the text? Reply with the code only."}],
-                                "max_tokens": 2048}))?;
+                                "max_tokens": 2048}),
+            )?;
             let t = r.get("timings").cloned().unwrap_or_default();
-            let ans = r["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string();
-            res.insert("needle_prompt_tok".into(), t.get("prompt_n").cloned().unwrap_or(Value::Null));
-            res.insert("needle_pp".into(), json!(text::round_int(num(&t, "prompt_per_second")?)));
+            let ans = r["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            res.insert(
+                "needle_prompt_tok".into(),
+                t.get("prompt_n").cloned().unwrap_or(Value::Null),
+            );
+            res.insert(
+                "needle_pp".into(),
+                json!(text::round_int(num(&t, "prompt_per_second")?)),
+            );
             res.insert("needle_ok".into(), json!(ans.contains("7391-QX-42")));
             res.insert("needle_answer".into(), json!(text::head(&ans, 60)));
         }

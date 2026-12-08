@@ -1,6 +1,6 @@
 # bench
 
-`bench.py` starts its own `llama-server` on port 8099 with the flags you pass and measures, through the real HTTP API:
+`local-ai-bench` (`bench/main.rs`) starts its own `llama-server` on port 8099 with the flags you pass and measures, through the real HTTP API:
 
 | test | what | why |
 |---|---|---|
@@ -9,7 +9,8 @@
 | `needle` | ~213k-token prompt with one hidden fact; checks the answer | long context actually works |
 
 ```
-python3 bench/bench.py --bin ~/llama.cpp --model model.gguf --label my-run --tests short,deep -- \
+cargo build --release   # builds local-ai and local-ai-bench
+target/release/local-ai-bench --bin ~/llama.cpp --model model.gguf --label my-run --tests short,deep -- \
   -c 262144 -fa on -ctk q8_0 -ctv q8_0 --load-mode none --moe-cache-mib auto
 ```
 

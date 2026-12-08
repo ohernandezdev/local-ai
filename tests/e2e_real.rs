@@ -20,15 +20,31 @@ use std::time::{Duration, Instant};
 
 fn step(args: &[&str]) -> Out {
     let t0 = Instant::now();
-    let o = Command::new(bin()).args(args).stdin(Stdio::null()).output().unwrap();
+    let o = Command::new(bin())
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
     let r = Out {
         code: status_code(&o.status),
         stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
     };
-    let tail = |s: &str| s.trim().chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect::<String>();
-    println!("{}", json!({"step": args.join(" "), "exit": r.code, "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
-                          "stdout": tail(&r.stdout), "stderr": tail(&r.stderr)}));
+    let tail = |s: &str| {
+        s.trim()
+            .chars()
+            .rev()
+            .take(600)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<String>()
+    };
+    println!(
+        "{}",
+        json!({"step": args.join(" "), "exit": r.code, "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+                          "stdout": tail(&r.stdout), "stderr": tail(&r.stderr)})
+    );
     r
 }
 
@@ -42,14 +58,29 @@ fn must(args: &[&str]) -> Out {
 fn model_processes() -> BTreeMap<u32, (String, String)> {
     let mut out = BTreeMap::new();
     for e in std::fs::read_dir("/proc").unwrap().flatten() {
-        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
-        let (Ok(cmd), Ok(cg)) = (std::fs::read(format!("/proc/{pid}/cmdline")), std::fs::read_to_string(format!("/proc/{pid}/cgroup"))) else {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
-        let argv: Vec<String> = cmd.split(|c| *c == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        let (Ok(cmd), Ok(cg)) = (
+            std::fs::read(format!("/proc/{pid}/cmdline")),
+            std::fs::read_to_string(format!("/proc/{pid}/cgroup")),
+        ) else {
+            continue;
+        };
+        let argv: Vec<String> = cmd
+            .split(|c| *c == 0)
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
         let name = argv[0].rsplit('/').next().unwrap_or("").to_string();
-        if name == "llama-server" || argv.iter().any(|a| a.ends_with("main.py") && a.contains("ComfyUI")) {
-            out.insert(pid, (name, cg.trim().rsplit('/').next().unwrap_or("").to_string()));
+        if name == "llama-server"
+            || argv
+                .iter()
+                .any(|a| a.ends_with("main.py") && a.contains("ComfyUI"))
+        {
+            out.insert(
+                pid,
+                (name, cg.trim().rsplit('/').next().unwrap_or("").to_string()),
+            );
         }
     }
     out
@@ -58,9 +89,17 @@ fn model_processes() -> BTreeMap<u32, (String, String)> {
 fn summary(status: &Value) -> Value {
     let mut m = serde_json::Map::new();
     for (k, v) in status["services"].as_object().unwrap() {
-        let mut loaded: Vec<String> = v["loaded_models"].as_array().into_iter().flatten().map(|x| x.as_str().unwrap_or("").to_string()).collect();
+        let mut loaded: Vec<String> = v["loaded_models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|x| x.as_str().unwrap_or("").to_string())
+            .collect();
         loaded.sort();
-        m.insert(k.clone(), json!({"running": v["running"], "loaded": loaded}));
+        m.insert(
+            k.clone(),
+            json!({"running": v["running"], "loaded": loaded}),
+        );
     }
     Value::Object(m)
 }
@@ -68,7 +107,14 @@ fn summary(status: &Value) -> Value {
 fn the_steps(preset: &str) -> Result<(), String> {
     must(&["up", "llm"]);
     must(&["load", preset]);
-    let mut watch = Guard(Command::new(bin()).args(["monitor", "--watch"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap());
+    let mut watch = Guard(
+        Command::new(bin())
+            .args(["monitor", "--watch"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let events: Arc<Mutex<Vec<Value>>> = Arc::default();
     let ev = events.clone();
     let out = watch.0.stdout.take().unwrap();
@@ -86,7 +132,12 @@ fn the_steps(preset: &str) -> Result<(), String> {
         return Err(format!("test llm: {res}"));
     }
     let t0 = Instant::now();
-    let done = |e: &Arc<Mutex<Vec<Value>>>| e.lock().unwrap().iter().any(|e| e["event"] == "llm_request_done");
+    let done = |e: &Arc<Mutex<Vec<Value>>>| {
+        e.lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["event"] == "llm_request_done")
+    };
     while t0.elapsed() < Duration::from_secs(60) && !done(&events) {
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -94,20 +145,29 @@ fn the_steps(preset: &str) -> Result<(), String> {
     let code = status_code(&watch.0.wait().unwrap());
     let _ = reader.join();
     let evs = events.lock().unwrap().clone();
-    println!("{}", json!({"step": "monitor --watch", "exit": code, "events": evs.iter().map(|e| e["event"].clone()).collect::<Vec<_>>(),
-                          "llm_request_done": evs.iter().filter(|e| e["event"] == "llm_request_done").collect::<Vec<_>>()}));
+    println!(
+        "{}",
+        json!({"step": "monitor --watch", "exit": code, "events": evs.iter().map(|e| e["event"].clone()).collect::<Vec<_>>(),
+                          "llm_request_done": evs.iter().filter(|e| e["event"] == "llm_request_done").collect::<Vec<_>>()})
+    );
     if code != 0 || !done(&events) {
         return Err("no llm_request_done event".into());
     }
     let r = must(&["up", "comfy"]);
-    if !r.stdout.contains("llm: stopping (shares the GPU with comfy)") {
+    if !r
+        .stdout
+        .contains("llm: stopping (shares the GPU with comfy)")
+    {
         return Err(format!("up comfy did not stop the llm: {}", r.stdout));
     }
     let st = json(&must(&["status", "--json"]).stdout);
     if st["services"]["llm"]["running"] != false || st["services"]["comfy"]["running"] != true {
         return Err(format!("after up comfy: {}", summary(&st)));
     }
-    println!("{}", json!({"check": "llm stopped automatically when comfy started", "services": summary(&st)}));
+    println!(
+        "{}",
+        json!({"check": "llm stopped automatically when comfy started", "services": summary(&st)})
+    );
     let r = must(&["test", "comfy", "--json"]);
     if json(&r.stdout)["results"]["comfy"]["ok"] != true {
         return Err("test comfy".into());
@@ -124,7 +184,8 @@ fn e2e_real() {
     let before = json(&must(&["status", "--json"]).stdout);
     let rec = summary(&before);
     println!("{}", json!({"recorded": rec}));
-    let result = std::panic::catch_unwind(|| the_steps(&preset)).unwrap_or_else(|_| Err("a step failed".into()));
+    let result = std::panic::catch_unwind(|| the_steps(&preset))
+        .unwrap_or_else(|_| Err("a step failed".into()));
     if let Err(e) = &result {
         println!("{}", json!({"failed": e}));
     }
@@ -139,7 +200,12 @@ fn e2e_real() {
     if running("llm") {
         step(&["up", "llm"]);
         let now = summary(&json(&step(&["status", "--json"]).stdout));
-        let want: Vec<String> = rec["llm"]["loaded"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+        let want: Vec<String> = rec["llm"]["loaded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_string())
+            .collect();
         for m in now["llm"]["loaded"].as_array().unwrap() {
             let m = m.as_str().unwrap();
             if !want.iter().any(|w| w == m) {
@@ -147,7 +213,12 @@ fn e2e_real() {
             }
         }
         for m in &want {
-            if !now["llm"]["loaded"].as_array().unwrap().iter().any(|x| x == m.as_str()) {
+            if !now["llm"]["loaded"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x == m.as_str())
+            {
                 step(&["load", m]);
             }
         }
@@ -156,9 +227,16 @@ fn e2e_real() {
     std::thread::sleep(Duration::from_secs(2));
     let stray: Vec<(u32, (String, String))> = model_processes()
         .into_iter()
-        .filter(|(p, (_, unit))| !before_procs.contains_key(p) && !unit.starts_with("local-ai-llm.service") && !unit.starts_with("local-ai-comfy.service"))
+        .filter(|(p, (_, unit))| {
+            !before_procs.contains_key(p)
+                && !unit.starts_with("local-ai-llm.service")
+                && !unit.starts_with("local-ai-comfy.service")
+        })
         .collect();
-    println!("{}", json!({"restored": after == rec, "after": after, "new_model_processes_outside_units": format!("{stray:?}")}));
+    println!(
+        "{}",
+        json!({"restored": after == rec, "after": after, "new_model_processes_outside_units": format!("{stray:?}")})
+    );
     let ok = result.is_ok() && after == rec && stray.is_empty();
     println!("{}", json!({"e2e": if ok { "PASS" } else { "FAIL" }}));
     assert!(ok);

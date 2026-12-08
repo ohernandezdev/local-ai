@@ -46,18 +46,36 @@ fn paths(dir: &Path) -> Vec<(&'static str, String)> {
     );
     let nobin = dir.join("nobin");
     std::fs::create_dir_all(&nobin).unwrap();
-    for tool in ["systemctl", "ss", "journalctl", "docker", "systemd-run", "sh", "cat", "true"] {
+    for tool in [
+        "systemctl",
+        "ss",
+        "journalctl",
+        "docker",
+        "systemd-run",
+        "sh",
+        "cat",
+        "true",
+    ] {
         if let Some(src) = which(tool) {
             let _ = std::os::unix::fs::symlink(src, nobin.join(tool));
         }
     }
-    vec![("fake-gpu", format!("{}:/usr/bin:/bin", fake.display())), ("no-gpu", nobin.display().to_string())]
+    vec![
+        ("fake-gpu", format!("{}:/usr/bin:/bin", fake.display())),
+        ("no-gpu", nobin.display().to_string()),
+    ]
 }
 
 /// Fixture configs: (name, LOCAL_AI_CONFIG, HOME).
 fn fixtures(tmp: &Path) -> Vec<(&'static str, PathBuf, PathBuf)> {
     let home = tmp.join("home");
-    for d in ["llm", "ComfyUI/models/checkpoints", "ComfyUI/models/loras", "ComfyUI/models/empty", "fc"] {
+    for d in [
+        "llm",
+        "ComfyUI/models/checkpoints",
+        "ComfyUI/models/loras",
+        "ComfyUI/models/empty",
+        "fc",
+    ] {
         std::fs::create_dir_all(home.join(d)).unwrap();
     }
     let m = home.join("ComfyUI/models");
@@ -100,7 +118,13 @@ fn fixtures(tmp: &Path) -> Vec<(&'static str, PathBuf, PathBuf)> {
             ),
         ),
         ("badsize", "[llm]\nmemory_max = \"lots\"\n".into()),
-        ("badswap", "[llm]\nmemory_swap_max = 12\nmemory_max = \"1.5T\"\n".into()),
+        (
+            "badswap",
+            // test ports and units: the defaults would reach the real service
+            "[llm]\nport = 18999\nunit = \"local-ai-diff-llm.service\"\nmemory_swap_max = 12\nmemory_max = \"1.5T\"\n\
+             [comfy]\nport = 18998\nunit = \"local-ai-diff-comfy.service\"\n"
+                .into(),
+        ),
         ("badmin", "[llm]\nmin_available_gb = \"many\"\n".into()),
         ("badtoml", "[llm\nport = 1\n".into()),
     ];
@@ -115,17 +139,48 @@ fn fixtures(tmp: &Path) -> Vec<(&'static str, PathBuf, PathBuf)> {
 }
 
 const COMMANDS: &[&[&str]] = &[
-    &[], &["help"], &["-h"], &["--help"], &["help", "extra", "--json"],
-    &["status"], &["status", "--json"], &["ps", "--json"], &["--json", "status"],
-    &["models"], &["models", "--json"], &["ls"],
-    &["gpu"], &["gpu", "--json"],
-    &["frobnicate"], &["up", "nope"], &["up", "firecrawl"], &["down", "nope"], &["restart", "nope"], &["test", "nope"],
-    &["load"], &["logs"], &["logs", "nope"], &["logs", "gpu"],
-    &["test"], &["test", "--json"], &["test", "llm", "--json"], &["test", "gpu"], &["test", "all", "--json"],
-    &["unload"], &["unload", "tiny"],
-    &["down"], &["down", "llm"], &["stop", "comfy"], &["down", "all"],
-    &["run"], &["run", "--nope", "true"], &["run", "--force"], &["run", "--"],
-    &["monitor", "--once"], &["monitor", "--json"], &["top", "--once"],
+    &[],
+    &["help"],
+    &["-h"],
+    &["--help"],
+    &["help", "extra", "--json"],
+    &["status"],
+    &["status", "--json"],
+    &["ps", "--json"],
+    &["--json", "status"],
+    &["models"],
+    &["models", "--json"],
+    &["ls"],
+    &["gpu"],
+    &["gpu", "--json"],
+    &["frobnicate"],
+    &["up", "nope"],
+    &["up", "firecrawl"],
+    &["down", "nope"],
+    &["restart", "nope"],
+    &["test", "nope"],
+    &["load"],
+    &["logs"],
+    &["logs", "nope"],
+    &["logs", "gpu"],
+    &["test"],
+    &["test", "--json"],
+    &["test", "llm", "--json"],
+    &["test", "gpu"],
+    &["test", "all", "--json"],
+    &["unload"],
+    &["unload", "tiny"],
+    &["down"],
+    &["down", "llm"],
+    &["stop", "comfy"],
+    &["down", "all"],
+    &["run"],
+    &["run", "--nope", "true"],
+    &["run", "--force"],
+    &["run", "--"],
+    &["monitor", "--once"],
+    &["monitor", "--json"],
+    &["top", "--once"],
 ];
 
 // ---------- a fake HTTP server: routes from JSON, sequences, a log of the requests ----------
@@ -172,24 +227,38 @@ fn serve(port: u16, state: Shared) {
                         headers.insert(k.to_lowercase(), v.trim().to_string());
                     }
                 }
-                let n: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let n: usize = headers
+                    .get("content-length")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
                 let mut body = vec![0u8; n];
                 let _ = r.read_exact(&mut body);
                 let mut it = first.split_whitespace();
-                let (method, path) = (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string());
+                let (method, path) = (
+                    it.next().unwrap_or("").to_string(),
+                    it.next().unwrap_or("").to_string(),
+                );
                 let route = {
                     let mut st = state.lock().unwrap();
                     if path != "/" {
                         // GET / never comes from the CLI here (Firecrawl is off): a desktop tool probing new ports
                         st.log.push(format!(
                             "{port} {method} {path} Connection: {} Content-Type: {} body: {}",
-                            headers.get("connection").map(String::as_str).unwrap_or("None"),
-                            headers.get("content-type").map(String::as_str).unwrap_or("None"),
+                            headers
+                                .get("connection")
+                                .map(String::as_str)
+                                .unwrap_or("None"),
+                            headers
+                                .get("content-type")
+                                .map(String::as_str)
+                                .unwrap_or("None"),
                             n > 0
                         ));
                     }
                     let plain = path.split('?').next().unwrap_or("").to_string();
-                    let key = [format!("{method} {path}"), path.clone(), plain].into_iter().find(|k| st.routes.get(k).is_some());
+                    let key = [format!("{method} {path}"), path.clone(), plain]
+                        .into_iter()
+                        .find(|k| st.routes.get(k).is_some());
                     match key.and_then(|k| st.routes.get(&k).cloned().map(|v| (k, v))) {
                         Some((k, Value::Array(seq))) => {
                             let i = st.counts.entry(k).or_insert(0);
@@ -207,11 +276,17 @@ fn serve(port: u16, state: Shared) {
                     Value::Null if route.get("body").is_none() => Vec::new(),
                     other => serde_json::to_vec(other).unwrap(),
                 };
-                let mut head = format!("HTTP/1.1 {status} {}\r\n", route["reason"].as_str().unwrap_or(reason(status)));
+                let mut head = format!(
+                    "HTTP/1.1 {status} {}\r\n",
+                    route["reason"].as_str().unwrap_or(reason(status))
+                );
                 for (k, v) in route["headers"].as_object().into_iter().flatten() {
                     head += &format!("{k}: {}\r\n", v.as_str().unwrap_or(""));
                 }
-                head += &format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                head += &format!(
+                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
                 let mut s = s;
                 let _ = s.write_all(head.as_bytes());
                 let _ = s.write_all(&body);
@@ -262,24 +337,59 @@ fn scenarios(home: &Path) -> Vec<(&'static str, Value, Value, Vec<Cmd>)> {
                 {"id": "other", "status": {"value": "unloaded"}}]}}})),
             comfy(json!({})),
             vec![
-                Args(vec!["status"]), Args(vec!["status", "--json"]), Args(vec!["models", "--json"]), Args(vec!["models"]),
-                Args(vec!["test", "--json"]), Args(vec!["test"]), Args(vec!["test", "llm"]), Args(vec!["monitor", "--json"]),
-                Args(vec!["monitor", "--once"]), Args(vec!["load", "nope"]),
+                Args(vec!["status"]),
+                Args(vec!["status", "--json"]),
+                Args(vec!["models", "--json"]),
+                Args(vec!["models"]),
+                Args(vec!["test", "--json"]),
+                Args(vec!["test"]),
+                Args(vec!["test", "llm"]),
+                Args(vec!["monitor", "--json"]),
+                Args(vec!["monitor", "--once"]),
+                Args(vec!["load", "nope"]),
             ],
         ),
-        ("comfy-queue-html", up(json!({"/models": loaded})), comfy(json!({"/queue": {"body": "<html>busy</html>"}})), vec![Args(vec!["monitor", "--json"])]),
+        (
+            "comfy-queue-html",
+            up(json!({"/models": loaded})),
+            comfy(json!({"/queue": {"body": "<html>busy</html>"}})),
+            vec![Args(vec!["monitor", "--json"])],
+        ),
         (
             "comfy-vram-null",
             up(json!({"/models": loaded})),
             comfy(json!({"/system_stats": {"body": {"devices": [{"vram_free": null}]}}})),
-            vec![Args(vec!["monitor", "--json"]), Args(vec!["test", "comfy", "--json"])],
+            vec![
+                Args(vec!["monitor", "--json"]),
+                Args(vec!["test", "comfy", "--json"]),
+            ],
         ),
-        ("router-data-null", up(json!({"/models": {"body": {"data": null}}})), json!({}), vec![Args(vec!["monitor", "--json"]), Args(vec!["models", "--json"])]),
-        ("slots-not-dicts", up(json!({"/models": loaded, "/slots": {"body": ["x"]}})), json!({}), vec![Args(vec!["monitor", "--json"])]),
-        ("comfy-html-stats", json!({}), json!({"/system_stats": {"body": "<html>"}}), vec![Args(vec!["test", "comfy", "--json"]), Args(vec!["status"])]),
+        (
+            "router-data-null",
+            up(json!({"/models": {"body": {"data": null}}})),
+            json!({}),
+            vec![
+                Args(vec!["monitor", "--json"]),
+                Args(vec!["models", "--json"]),
+            ],
+        ),
+        (
+            "slots-not-dicts",
+            up(json!({"/models": loaded, "/slots": {"body": ["x"]}})),
+            json!({}),
+            vec![Args(vec!["monitor", "--json"])],
+        ),
+        (
+            "comfy-html-stats",
+            json!({}),
+            json!({"/system_stats": {"body": "<html>"}}),
+            vec![Args(vec!["test", "comfy", "--json"]), Args(vec!["status"])],
+        ),
         (
             "chat-redirect-307",
-            up(json!({"/models": loaded, "POST /v1/chat/completions": {"status": 307, "headers": {"Location": "/v1/other"}}})),
+            up(
+                json!({"/models": loaded, "POST /v1/chat/completions": {"status": 307, "headers": {"Location": "/v1/other"}}}),
+            ),
             json!({}),
             vec![Args(vec!["test", "llm", "--json"])],
         ),
@@ -291,19 +401,28 @@ fn scenarios(home: &Path) -> Vec<(&'static str, Value, Value, Vec<Cmd>)> {
         ),
         (
             "http-500-on-load",
-            up(json!({"/models": [loaded, loaded, unloaded], "POST /models/unload": {"body": {}},
-                      "POST /models/load": {"status": 500, "body": "boom"}})),
+            up(
+                json!({"/models": [loaded, loaded, unloaded], "POST /models/unload": {"body": {}},
+                      "POST /models/load": {"status": 500, "body": "boom"}}),
+            ),
             json!({}),
             vec![Shell("\"$LAI\" load other --force 2>&1 | cat")],
         ),
         (
             "load-flow",
-            up(json!({"/models": [loaded, loaded, unloaded, models(&[("tiny", "unloaded"), ("other", "loaded")])],
-                      "POST /models/unload": {"body": {}}, "POST /models/load": {"body": {"success": true}}})),
+            up(
+                json!({"/models": [loaded, loaded, unloaded, models(&[("tiny", "unloaded"), ("other", "loaded")])],
+                      "POST /models/unload": {"body": {}}, "POST /models/load": {"body": {"success": true}}}),
+            ),
             json!({}),
             vec![Args(vec!["load", "other", "--force"])],
         ),
-        ("unload-flow", up(json!({"/models": [loaded, loaded, unloaded], "POST /models/unload": {"body": ""}})), json!({}), vec![Args(vec!["unload"])]),
+        (
+            "unload-flow",
+            up(json!({"/models": [loaded, loaded, unloaded], "POST /models/unload": {"body": ""}})),
+            json!({}),
+            vec![Args(vec!["unload"])],
+        ),
         (
             "broken-pipe",
             json!({}),
@@ -324,23 +443,46 @@ fn mask(s: &str, tmp: &Path) -> String {
     let mut s = s
         .replace(&tmp.display().to_string(), "<TMP>")
         .replace(&test_exe().display().to_string(), "<TESTBIN>");
-    s = regex::Regex::new(&format!(r"\b{}\b", std::process::id())).unwrap().replace_all(&s, "<SELF>").into_owned();
+    s = regex::Regex::new(&format!(r"\b{}\b", std::process::id()))
+        .unwrap()
+        .replace_all(&s, "<SELF>")
+        .into_owned();
     let rules: &[(&str, &str)] = &[
         (r"system\s+[\d.]+ of (?:[\d.]+|<G>)", "system <G> of <G>"),
-        (r#"("(?:available_bytes|total_bytes|rss_bytes|current_bytes|swap_current_bytes)": )\d+"#, "${1}<N>"),
+        (
+            r#"("(?:available_bytes|total_bytes|rss_bytes|current_bytes|swap_current_bytes)": )\d+"#,
+            "${1}<N>",
+        ),
         (r#"("time": )"\d\d:\d\d:\d\d""#, r#"${1}"<T>""#),
         (r#"("uptime_s": )[\d.e+-]+"#, "${1}<S>"),
-        (r#"(?s)("llm_processes_outside_service": )\[.*?\n    \]|("llm_processes_outside_service": )\[\]"#, "${1}${2}<PROCS>"),
-        (r#"(?s)("runs": )\[.*?\n    \]|("runs": )\[\]"#, "${1}${2}<RUNS>"),
+        (
+            r#"(?s)("llm_processes_outside_service": )\[.*?\n    \]|("llm_processes_outside_service": )\[\]"#,
+            "${1}${2}<PROCS>",
+        ),
+        (
+            r#"(?s)("runs": )\[.*?\n    \]|("runs": )\[\]"#,
+            "${1}${2}<RUNS>",
+        ),
         (r"(?m)^! LLM outside the service: .*\n", ""),
+        // the duplicate-LLM warning of a --force start lists whatever other LLMs run on this machine
+        (
+            r"(?s)local-ai: WARNING \(--force\): .*?local-ai: the RAM cap still applies[^\n]*\n",
+            "",
+        ),
         (r"(?m)^◆ run scope .*\n", ""),
         (r"\b\d+\.\d GiB( RSS| available|\s{2,}\S)", "<G> GiB$1"),
         (r"\bRAM \[[█░]+\] [\d.]+/", "RAM [<bar>] <G>/"),
         (r"of \d+\.\d GiB \(a model", "of <G> GiB (a model"),
-        (r"local-ai monitor   \d\d:\d\d:\d\d", "local-ai monitor   <T>"),
+        (
+            r"local-ai monitor   \d\d:\d\d:\d\d",
+            "local-ai monitor   <T>",
+        ),
     ];
     for (pat, rep) in rules {
-        s = regex::Regex::new(pat).unwrap().replace_all(&s, *rep).into_owned();
+        s = regex::Regex::new(pat)
+            .unwrap()
+            .replace_all(&s, *rep)
+            .into_owned();
     }
     s
 }
@@ -348,7 +490,11 @@ fn mask(s: &str, tmp: &Path) -> String {
 fn slug(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
-        out.push(if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' });
+        out.push(if c.is_ascii_alphanumeric() || c == '-' {
+            c
+        } else {
+            '_'
+        });
     }
     out.trim_matches('_').chars().take(120).collect()
 }
@@ -367,7 +513,11 @@ impl Runner {
         let name = slug(label);
         assert!(!self.seen.contains(&name), "two cases named {name}");
         self.seen.push(name.clone());
-        let mut got = format!("case: {label}\nexit: {}\n--- stdout\n{}", o.code, mask(&o.stdout, tmp));
+        let mut got = format!(
+            "case: {label}\nexit: {}\n--- stdout\n{}",
+            o.code,
+            mask(&o.stdout, tmp)
+        );
         if !requests.is_empty() {
             got += &format!("--- requests\n{requests}");
         }
@@ -377,20 +527,29 @@ impl Runner {
             std::fs::write(&path, &with_err).unwrap();
             return;
         }
-        let want = std::fs::read_to_string(&path).unwrap_or_else(|_| format!("(no snapshot {})", path.display()));
+        let want = std::fs::read_to_string(&path)
+            .unwrap_or_else(|_| format!("(no snapshot {})", path.display()));
         let (want, got) = if self.other_impl {
-            (want.split("--- stderr\n").next().unwrap_or("").to_string(), got)
+            (
+                want.split("--- stderr\n").next().unwrap_or("").to_string(),
+                got,
+            )
         } else {
             (want, with_err)
         };
         if want != got {
-            self.failures.push(format!("{label}\n--- want\n{want}\n--- got\n{got}"));
+            self.failures
+                .push(format!("{label}\n--- want\n{want}\n--- got\n{got}"));
         }
     }
 
     fn run(&self, args: &[&str], env: &[(&str, String)], cwd: &Path) -> Out {
         let mut c = std::process::Command::new(&self.cmd[0]);
-        c.args(&self.cmd[1..]).args(args).current_dir(cwd).env_remove("LOCAL_AI_BIN").env_remove("http_proxy");
+        c.args(&self.cmd[1..])
+            .args(args)
+            .current_dir(cwd)
+            .env_remove("LOCAL_AI_BIN")
+            .env_remove("http_proxy");
         for (k, v) in env {
             c.env(k, v);
         }
@@ -403,9 +562,17 @@ impl Runner {
     }
 
     fn shell(&self, line: &str, env: &[(&str, String)], cwd: &Path) -> Out {
-        let lai = self.cmd.iter().map(|x| format!("'{x}'")).collect::<Vec<_>>().join(" ");
+        let lai = self
+            .cmd
+            .iter()
+            .map(|x| format!("'{x}'"))
+            .collect::<Vec<_>>()
+            .join(" ");
         let mut c = std::process::Command::new("bash");
-        c.args(["-c", &line.replace("\"$LAI\"", &lai)]).current_dir(cwd).env_remove("LOCAL_AI_BIN").env_remove("http_proxy");
+        c.args(["-c", &line.replace("\"$LAI\"", &lai)])
+            .current_dir(cwd)
+            .env_remove("LOCAL_AI_BIN")
+            .env_remove("http_proxy");
         for (k, v) in env {
             c.env(k, v);
         }
@@ -424,7 +591,10 @@ fn snapshots() {
     std::fs::create_dir_all(&dir).unwrap();
     let other = std::env::var("LOCAL_AI_SNAPSHOT_CMD").ok();
     let mut r = Runner {
-        cmd: other.clone().map(|c| c.split(' ').map(String::from).collect()).unwrap_or_else(|| vec![bin().display().to_string()]),
+        cmd: other
+            .clone()
+            .map(|c| c.split(' ').map(String::from).collect())
+            .unwrap_or_else(|| vec![bin().display().to_string()]),
         other_impl: other.is_some(),
         update: std::env::var("UPDATE_SNAPSHOTS").is_ok(),
         dir,
@@ -436,14 +606,28 @@ fn snapshots() {
 
     for (cname, config, home) in fixtures(&t) {
         for (pname, path) in paths(&t.join(cname)) {
-            let cmds: Vec<&[&str]> = if matches!(cname, "basic" | "firecrawl") || pname == "fake-gpu" { COMMANDS.to_vec() } else { vec![&[]] };
+            let cmds: Vec<&[&str]> =
+                if matches!(cname, "basic" | "firecrawl") || pname == "fake-gpu" {
+                    COMMANDS.to_vec()
+                } else {
+                    vec![&[]]
+                };
             for cmd in cmds {
                 if cname.starts_with("bad") && !(cmd.is_empty() || cmd == ["status", "--json"]) {
                     continue;
                 }
-                let env = [("LOCAL_AI_CONFIG", config.display().to_string()), ("HOME", home.display().to_string()), ("PATH", path.clone())];
+                let env = [
+                    ("LOCAL_AI_CONFIG", config.display().to_string()),
+                    ("HOME", home.display().to_string()),
+                    ("PATH", path.clone()),
+                ];
                 let o = r.run(cmd, &env, &t);
-                r.check(&format!("{cname}/{pname}: local-ai {}", cmd.join(" ")), &t, o, "");
+                r.check(
+                    &format!("{cname}/{pname}: local-ai {}", cmd.join(" ")),
+                    &t,
+                    o,
+                    "",
+                );
             }
         }
     }
@@ -451,7 +635,11 @@ fn snapshots() {
     // ---- fake services ----
     let home = t.join("svc-home");
     sparse(&home.join("m.gguf"), 3_000_000);
-    std::fs::write(home.join("models.ini"), "[tiny]\nmodel = /x\n[other]\nmodel = /y\n").unwrap();
+    std::fs::write(
+        home.join("models.ini"),
+        "[tiny]\nmodel = /x\n[other]\nmodel = /y\n",
+    )
+    .unwrap();
     let cfg = t.join("svc.toml");
     std::fs::write(
         &cfg,
@@ -470,7 +658,11 @@ fn snapshots() {
     for (name, lr, cr, cmds) in scenarios(&home) {
         llm.lock().unwrap().routes = lr;
         comfy.lock().unwrap().routes = cr;
-        let env = [("LOCAL_AI_CONFIG", cfg.display().to_string()), ("HOME", home.display().to_string()), ("PATH", fake_gpu.clone())];
+        let env = [
+            ("LOCAL_AI_CONFIG", cfg.display().to_string()),
+            ("HOME", home.display().to_string()),
+            ("PATH", fake_gpu.clone()),
+        ];
         for cmd in cmds {
             for s in [&llm, &comfy] {
                 let mut s = s.lock().unwrap();
@@ -478,12 +670,25 @@ fn snapshots() {
                 s.log.clear();
             }
             let (label, o) = match &cmd {
-                Cmd::Args(a) => (format!("services/{name}: local-ai {}", a.join(" ")), r.run(a, &env, &t)),
+                Cmd::Args(a) => (
+                    format!("services/{name}: local-ai {}", a.join(" ")),
+                    r.run(a, &env, &t),
+                ),
                 Cmd::Shell(line) => (format!("services/{name}: {line}"), r.shell(line, &env, &t)),
             };
-            let reqs: String = [&llm, &comfy].iter().flat_map(|s| s.lock().unwrap().log.clone()).map(|l| l + "\n").collect();
+            let reqs: String = [&llm, &comfy]
+                .iter()
+                .flat_map(|s| s.lock().unwrap().log.clone())
+                .map(|l| l + "\n")
+                .collect();
             r.check(&label, &t, o, &reqs);
         }
     }
-    assert!(r.failures.is_empty(), "{} of {} cases differ:\n\n{}", r.failures.len(), r.seen.len(), r.failures.join("\n\n"));
+    assert!(
+        r.failures.is_empty(),
+        "{} of {} cases differ:\n\n{}",
+        r.failures.len(),
+        r.seen.len(),
+        r.failures.join("\n\n")
+    );
 }

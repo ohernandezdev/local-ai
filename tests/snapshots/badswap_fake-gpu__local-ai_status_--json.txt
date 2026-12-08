@@ -4,27 +4,26 @@ exit: 0
 {
   "services": {
     "llm": {
-      "running": true,
-      "url": "http://127.0.0.1:8080",
+      "running": false,
+      "url": "http://127.0.0.1:18999",
       "managed_by": "systemd",
       "description": "llama.cpp router (llama-server --models-preset)",
-      "unit_active": true,
-      "loaded_models": [],
+      "unit_active": false,
       "memory": {
-        "unit": "local-ai-llm.service",
-        "active": true,
-        "current_bytes": <N>,
-        "max_bytes": 40802189312,
-        "swap_current_bytes": <N>,
-        "swap_max_bytes": 2147483648,
-        "description": "local-ai: LLM endpoint",
+        "unit": "local-ai-diff-llm.service",
+        "active": false,
+        "current_bytes": null,
+        "max_bytes": null,
+        "swap_current_bytes": null,
+        "swap_max_bytes": null,
+        "description": "local-ai-diff-llm.service",
         "config_max": "1.5T",
         "config_swap_max": "12"
       }
     },
     "comfy": {
       "running": false,
-      "url": "http://127.0.0.1:8188",
+      "url": "http://127.0.0.1:18998",
       "managed_by": "systemd",
       "description": "ComfyUI (image / video)",
       "unit_active": false

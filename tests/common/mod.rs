@@ -85,7 +85,9 @@ fn out(o: Output) -> Out {
 /// Run the CLI with `LOCAL_AI_CONFIG=config` (and extra environment).
 pub fn cli(config: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
     let mut c = Command::new(bin());
-    c.args(args).env("LOCAL_AI_CONFIG", config).stdin(Stdio::null());
+    c.args(args)
+        .env("LOCAL_AI_CONFIG", config)
+        .stdin(Stdio::null());
     for (k, v) in env {
         c.env(k, v);
     }
@@ -102,12 +104,25 @@ pub fn sh(script: &str, env: &[(&str, &str)]) -> Out {
 }
 
 pub fn which(name: &str) -> Option<PathBuf> {
-    std::env::var("PATH").ok()?.split(':').map(|d| Path::new(d).join(name)).find(|p| p.is_file())
+    std::env::var("PATH")
+        .ok()?
+        .split(':')
+        .map(|d| Path::new(d).join(name))
+        .find(|p| p.is_file())
 }
 
 /// The command line that starts this test binary as a helper (argv after the program).
 pub fn helper_args() -> Vec<String> {
-    ["helper_entry", "--exact", "--ignored", "--nocapture", "--test-threads=1", "-q"].map(String::from).to_vec()
+    [
+        "helper_entry",
+        "--exact",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+        "-q",
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 pub fn test_exe() -> PathBuf {
@@ -116,7 +131,9 @@ pub fn test_exe() -> PathBuf {
 
 /// What a helper process does, from `LOCAL_AI_TEST_HELPER`: `listen:<port>`, `hog:<GiB>:<seconds>` or `sleep:<s>`.
 pub fn helper_main() {
-    let Ok(what) = std::env::var("LOCAL_AI_TEST_HELPER") else { return };
+    let Ok(what) = std::env::var("LOCAL_AI_TEST_HELPER") else {
+        return;
+    };
     let parts: Vec<&str> = what.split(':').collect();
     match parts[0] {
         "listen" => {
@@ -130,9 +147,15 @@ pub fn helper_main() {
             let cg = std::fs::read_to_string("/proc/self/cgroup").unwrap();
             println!("{}", cg.trim());
             let path = cg.trim().split_once("::").map(|x| x.1).unwrap_or("");
-            let max = std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.max")).unwrap_or_default();
+            let max = std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.max"))
+                .unwrap_or_default();
             println!("memory.max {}", max.trim());
-            println!("oom_score_adj {}", std::fs::read_to_string("/proc/self/oom_score_adj").unwrap().trim());
+            println!(
+                "oom_score_adj {}",
+                std::fs::read_to_string("/proc/self/oom_score_adj")
+                    .unwrap()
+                    .trim()
+            );
             let gib: f64 = parts[1].parse().unwrap();
             let mut chunks: Vec<Vec<u8>> = Vec::new();
             for _ in 0..(gib * 16.0) as usize {
@@ -167,7 +190,11 @@ pub fn spawn_helper(what: &str, dir: &Path, argv0: Option<&str>, new_session: bo
         None => test_exe(),
     };
     let mut c = Command::new(exe);
-    c.args(helper_args()).env("LOCAL_AI_TEST_HELPER", what).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    c.args(helper_args())
+        .env("LOCAL_AI_TEST_HELPER", what)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     if new_session {
         c.process_group(0);
     }

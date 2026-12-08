@@ -1,6 +1,6 @@
 # Inkling 2 Mini on RTX 5080 16 GB — benchmark results (2026-11-28)
 
-Harness: `bench/bench.py` (llama-server on :8099; `short` = 512 tokens decode, `deep` = 85k-token prompt + 256 decode,
+Harness: `bench/bench.py` (now the `local-ai-bench` binary, same tests) (llama-server on :8099; `short` = 512 tokens decode, `deep` = 85k-token prompt + 256 decode,
 `needle` = ~213k-token retrieval). Sampling temp 1.0, top-p 1.0, top-k 0, min-p 0. Run logs are written to `bench/logs/` (not committed).
 Machine: Ryzen 9800X3D, 64 GB RAM, Ubuntu 26.04, driver 595.99.02, CPU governor `performance`.
 Noise (4 identical runs of the default): ~1-3%. Treat differences under ~3% as ties.

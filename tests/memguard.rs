@@ -26,7 +26,10 @@ static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn need_systemd() -> bool {
     which("systemd-run").is_some()
         && matches!(
-            Command::new("systemctl").args(["--user", "is-system-running"]).output().map(|o| o.status.code()),
+            Command::new("systemctl")
+                .args(["--user", "is-system-running"])
+                .output()
+                .map(|o| o.status.code()),
             Ok(Some(0 | 1))
         )
 }
@@ -46,7 +49,11 @@ struct World {
 
 fn world() -> World {
     let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    World { tmp: Tmp::new("local-ai-memguard-"), procs: vec![], _g: g }
+    World {
+        tmp: Tmp::new("local-ai-memguard-"),
+        procs: vec![],
+        _g: g,
+    }
 }
 
 impl World {
@@ -92,7 +99,11 @@ impl World {
         let pid = p.id();
         self.procs.push(p);
         for _ in 0..100 {
-            if std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim() == "llama-server" {
+            if std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .unwrap_or_default()
+                .trim()
+                == "llama-server"
+            {
                 std::thread::sleep(Duration::from_millis(200));
                 let st = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
                 assert!(!st.contains("State:\tZ"), "fake llama-server exited");
@@ -105,7 +116,14 @@ impl World {
 
     fn our_scopes(&self) -> Vec<String> {
         let o = Command::new("systemctl")
-            .args(["--user", "list-units", "--all", "--plain", "--no-legend", "local-ai-run-*"])
+            .args([
+                "--user",
+                "list-units",
+                "--all",
+                "--plain",
+                "--no-legend",
+                "local-ai-run-*",
+            ])
             .output()
             .unwrap();
         String::from_utf8_lossy(&o.stdout)
@@ -118,12 +136,23 @@ impl World {
     fn service_pid(&self) -> u32 {
         for _ in 0..50 {
             let o = Command::new("systemctl")
-                .args(["--user", "show", &format!("{UNIT}.service"), "-p", "MainPID", "--value"])
+                .args([
+                    "--user",
+                    "show",
+                    &format!("{UNIT}.service"),
+                    "-p",
+                    "MainPID",
+                    "--value",
+                ])
                 .output()
                 .unwrap();
             let pid = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if pid != "" && pid != "0"
-                && std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim() == "llama-server"
+            if !pid.is_empty()
+                && pid != "0"
+                && std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .unwrap_or_default()
+                    .trim()
+                    == "llama-server"
             {
                 return pid.parse().unwrap();
             }
@@ -140,19 +169,32 @@ impl Drop for World {
             let _ = p.wait();
         }
         for verb in ["stop", "reset-failed"] {
-            let _ = Command::new("systemctl").args(["--user", verb, &format!("{UNIT}.service")]).output();
+            let _ = Command::new("systemctl")
+                .args(["--user", verb, &format!("{UNIT}.service")])
+                .output();
         }
         std::thread::sleep(Duration::from_millis(300));
         if !std::thread::panicking() {
-            assert_eq!(self.our_scopes(), Vec::<String>::new(), "a local-ai run scope was left behind");
-            let left = Command::new("pgrep").args(["-f", &self.tmp.path().display().to_string()]).output().unwrap();
+            assert_eq!(
+                self.our_scopes(),
+                Vec::<String>::new(),
+                "a local-ai run scope was left behind"
+            );
+            let left = Command::new("pgrep")
+                .args(["-f", &self.tmp.path().display().to_string()])
+                .output()
+                .unwrap();
             assert!(left.stdout.is_empty(), "a test process was left behind");
         }
     }
 }
 
 fn helper_cmd(what: &str) -> String {
-    format!("env LOCAL_AI_TEST_HELPER={what} {} {}", test_exe().display(), helper_args().join(" "))
+    format!(
+        "env LOCAL_AI_TEST_HELPER={what} {} {}",
+        test_exe().display(),
+        helper_args().join(" ")
+    )
 }
 
 // ---- the cap ----
@@ -164,12 +206,23 @@ fn hog_is_oom_killed_inside_its_scope_and_the_parent_shell_survives() {
     }
     let w = world();
     let config = w.config(&[("memory_max", "\"1G\""), ("memory_swap_max", "\"0\"")]);
-    let script = format!("\"{}\" run --force -- {}; echo \"parent shell alive, rc=$?\"", bin().display(), helper_cmd("hog:3:0"));
+    let script = format!(
+        "\"{}\" run --force -- {}; echo \"parent shell alive, rc=$?\"",
+        bin().display(),
+        helper_cmd("hog:3:0")
+    );
     let r = sh(&script, &[("LOCAL_AI_CONFIG", config.to_str().unwrap())]);
-    eprintln!("\n--- OOM test stdout ---\n{}--- stderr ---\n{}", r.stdout, r.stderr);
+    eprintln!(
+        "\n--- OOM test stdout ---\n{}--- stderr ---\n{}",
+        r.stdout, r.stderr
+    );
     assert_eq!(r.code, 0);
     assert!(r.stdout.contains("parent shell alive, rc=137")); // SIGKILL from the OOM killer
-    assert!(Regex::new(r"0::/user\.slice/.*/local-ai-run-\d+-[0-9a-f]+\.scope").unwrap().is_match(&r.stdout));
+    assert!(
+        Regex::new(r"0::/user\.slice/.*/local-ai-run-\d+-[0-9a-f]+\.scope")
+            .unwrap()
+            .is_match(&r.stdout)
+    );
     assert!(r.stdout.contains(&format!("memory.max {GIB}")));
     assert!(r.stdout.contains("oom_score_adj 800"));
     assert!(!r.stdout.contains("allocated")); // it never got its 3 GiB
@@ -192,7 +245,11 @@ fn run_passes_the_exit_code_and_applies_the_caps() {
         Some(&config),
     );
     assert_eq!(r.code, 7, "{}", r.stderr);
-    let want = ["800".to_string(), (768u64 << 20).to_string(), (256u64 << 20).to_string()];
+    let want = [
+        "800".to_string(),
+        (768u64 << 20).to_string(),
+        (256u64 << 20).to_string(),
+    ];
     assert_eq!(r.stdout.split_whitespace().collect::<Vec<_>>(), want);
 }
 
@@ -202,7 +259,21 @@ fn run_takes_the_command_flags_verbatim() {
         return;
     }
     let w = world();
-    let r = w.cli(&["run", "--force", "--", "sh", "-c", "echo \"$@\"", "sh", "--force", "-f", "--json"], None);
+    let r = w.cli(
+        &[
+            "run",
+            "--force",
+            "--",
+            "sh",
+            "-c",
+            "echo \"$@\"",
+            "sh",
+            "--force",
+            "-f",
+            "--json",
+        ],
+        None,
+    );
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert_eq!(r.stdout.trim(), "--force -f --json");
 }
@@ -226,12 +297,20 @@ fn duplicate_llm_is_refused_and_force_overrides() {
     }
     let mut w = world();
     let pid = w.fake_llama_server();
-    for args in [&["run", "--", "true"][..], &["up", "llm"], &["load", "tiny"]] {
+    for args in [
+        &["run", "--", "true"][..],
+        &["up", "llm"],
+        &["load", "tiny"],
+    ] {
         let r = w.cli(args, None);
         assert_eq!(r.code, 3, "{args:?}: {}", r.stderr);
         assert!(r.stderr.contains("another LLM is already running"));
         assert!(
-            Regex::new(&format!(r"pid {pid}  llama-server  [\d.]+ GiB RSS  cgroup \S+\.scope")).unwrap().is_match(&r.stderr),
+            Regex::new(&format!(
+                r"pid {pid}  llama-server  [\d.]+ GiB RSS  cgroup \S+\.scope"
+            ))
+            .unwrap()
+            .is_match(&r.stderr),
             "{}",
             r.stderr
         );
@@ -254,7 +333,10 @@ fn duplicate_llm_is_refused_and_force_overrides() {
         .map(|p| p["pid"].as_u64().unwrap())
         .collect();
     assert!(outside.contains(&(pid as u64)));
-    assert!(w.procs[0].try_wait().unwrap().is_none(), "the guard must never stop the other LLM itself");
+    assert!(
+        w.procs[0].try_wait().unwrap().is_none(),
+        "the guard must never stop the other LLM itself"
+    );
 }
 
 #[test]
@@ -266,7 +348,11 @@ fn a_dead_llm_process_is_not_a_duplicate() {
     let pid = w.fake_llama_server();
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     std::thread::sleep(Duration::from_millis(200)); // not reaped yet: a zombie named llama-server
-    assert!(std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap().contains("State:\tZ"));
+    assert!(
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap()
+            .contains("State:\tZ")
+    );
     let r = w.cli(&["run", "--", "true"], None);
     assert!(!r.stderr.contains(&format!("pid {pid}")));
 }
@@ -281,11 +367,25 @@ fn processes_of_the_service_itself_are_not_duplicates() {
     let fake = w.tmp.write("llama-server", "#!/bin/sh\nsleep 300\n");
     std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let start = |extra: &[&str]| {
-        let mut args: Vec<String> =
-            ["--user", "--quiet", "--collect", &format!("--unit={UNIT}"), "--"].iter().map(|s| s.to_string()).collect();
+        let mut args: Vec<String> = [
+            "--user",
+            "--quiet",
+            "--collect",
+            &format!("--unit={UNIT}"),
+            "--",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         args.push(fake.display().to_string());
         args.extend(extra.iter().map(|s| s.to_string()));
-        assert!(Command::new("systemd-run").args(&args).status().unwrap().success());
+        assert!(
+            Command::new("systemd-run")
+                .args(&args)
+                .status()
+                .unwrap()
+                .success()
+        );
     };
     // the router holds no model: neither up/load nor run count it
     start(&["--models-preset", "x.ini"]);
@@ -293,8 +393,20 @@ fn processes_of_the_service_itself_are_not_duplicates() {
     let r = w.cli(&["run", "--", "true"], None);
     assert!(!r.stderr.contains(&format!("pid {pid}")));
     let status = json(&w.cli(&["status", "--json"], None).stdout);
-    assert!(!status["memory"]["llm_processes_outside_service"].as_array().unwrap().iter().any(|p| p["pid"] == pid));
-    assert!(Command::new("systemctl").args(["--user", "stop", &format!("{UNIT}.service")]).status().unwrap().success());
+    assert!(
+        !status["memory"]["llm_processes_outside_service"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["pid"] == pid)
+    );
+    assert!(
+        Command::new("systemctl")
+            .args(["--user", "stop", &format!("{UNIT}.service")])
+            .status()
+            .unwrap()
+            .success()
+    );
     // a model loaded by the service: a manual `run` would be a second LLM
     start(&["-m", "model.gguf"]);
     let pid = w.service_pid();
@@ -319,13 +431,16 @@ fn low_memavailable_is_refused_with_numbers_and_top_three() {
         r"only ([\d.]+) GiB of RAM available \(MemAvailable, of ([\d.]+) GiB total\), below min_available_gb = 100000 GiB\. Top RAM users:\n((?:  pid .*\n){3})",
     )
     .unwrap();
+    let top_line = Regex::new(r"^  pid \d+\s+\S+\s+[\d.]+ GiB  \S+").unwrap();
     for args in [&["run", "--", "true"][..], &["up", "llm"]] {
         let r = w.cli(args, Some(&config));
         assert_eq!(r.code, 3, "{}", r.stderr);
-        let m = re.captures(&r.stderr).unwrap_or_else(|| panic!("{}", r.stderr));
+        let m = re
+            .captures(&r.stderr)
+            .unwrap_or_else(|| panic!("{}", r.stderr));
         assert!((m[1].parse::<f64>().unwrap() * GIB as f64 - before).abs() < 3.0 * GIB as f64);
         for line in m[3].lines() {
-            assert!(Regex::new(r"^  pid \d+\s+\S+\s+[\d.]+ GiB  \S+").unwrap().is_match(line), "{line}");
+            assert!(top_line.is_match(line), "{line}");
         }
     }
     let r = w.cli(&["run", "--force", "--", "true"], Some(&config));
@@ -340,7 +455,10 @@ fn zero_turns_the_ram_check_off() {
         return;
     }
     let w = world();
-    let r = w.cli(&["run", "--force", "--", "true"], Some(&w.config(&[("min_available_gb", "0")])));
+    let r = w.cli(
+        &["run", "--force", "--", "true"],
+        Some(&w.config(&[("min_available_gb", "0")])),
+    );
     assert!(!r.stderr.contains("RAM available"));
 }
 
@@ -356,13 +474,20 @@ fn status_and_monitor_show_a_run_scope_against_its_cap() {
     let config = w.config(&[("memory_max", "\"1G\"")]);
     let mut c = Command::new(bin());
     // the marker comes first: the scope's description keeps only the first 200 characters of the command
-    c.args(["run", "--force", "--", "env", &format!("LOCAL_AI_TEST_MARKER={}", w.tmp.path().display()), "LOCAL_AI_TEST_HELPER=hog:0.3:60"])
-        .arg(test_exe())
-        .args(helper_args())
-        .env("LOCAL_AI_CONFIG", &config)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
+    c.args([
+        "run",
+        "--force",
+        "--",
+        "env",
+        &format!("LOCAL_AI_TEST_MARKER={}", w.tmp.path().display()),
+        "LOCAL_AI_TEST_HELPER=hog:0.3:60",
+    ])
+    .arg(test_exe())
+    .args(helper_args())
+    .env("LOCAL_AI_CONFIG", &config)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .process_group(0);
     let mut p = c.spawn().unwrap();
     read_until(&mut p, "allocated");
     let status = json(&cli(&config, &["status", "--json"], &[]).stdout);
@@ -370,18 +495,40 @@ fn status_and_monitor_show_a_run_scope_against_its_cap() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|r| r["description"].as_str().unwrap_or("").contains(&w.tmp.path().display().to_string()))
+        .filter(|r| {
+            r["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&w.tmp.path().display().to_string())
+        })
         .collect();
     assert_eq!(runs.len(), 1, "{}", status["memory"]);
     assert_eq!(runs[0]["max_bytes"].as_u64().unwrap(), GIB);
     assert!(runs[0]["current_bytes"].as_u64().unwrap() as f64 > 0.25 * GIB as f64);
     let llm = &status["services"]["llm"]["memory"];
-    assert_eq!((llm["config_max"].as_str().unwrap(), llm["config_swap_max"].as_str().unwrap()), ("1G", "0"));
+    assert_eq!(
+        (
+            llm["config_max"].as_str().unwrap(),
+            llm["config_swap_max"].as_str().unwrap()
+        ),
+        ("1G", "0")
+    );
     let text = cli(&config, &["status"], &[]).stdout;
-    assert!(Regex::new(r"run scope .*\] 0\.\d/1\.0 GiB cap").unwrap().is_match(&text), "{text}");
+    assert!(
+        Regex::new(r"run scope .*\] 0\.\d/1\.0 GiB cap")
+            .unwrap()
+            .is_match(&text),
+        "{text}"
+    );
     let mon = json(&cli(&config, &["monitor", "--json"], &[]).stdout);
     let unit = runs[0]["unit"].as_str().unwrap();
-    assert!(mon["memory"]["runs"].as_array().unwrap().iter().any(|r| r["unit"] == unit));
+    assert!(
+        mon["memory"]["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["unit"] == unit)
+    );
     assert!(mon["memory"]["available_bytes"].as_u64().unwrap() > 0);
     unsafe { libc::kill(p.id() as i32, libc::SIGTERM) }; // forwarded to the command; the scope goes away
     let code = status_code(&p.wait().unwrap());
@@ -396,7 +543,10 @@ fn bench_starts_llama_server_inside_a_capped_scope() {
     if !need_systemd() {
         return;
     }
-    let busy = Command::new("ss").args(["-ltnH", "sport = :8099"]).output().unwrap();
+    let busy = Command::new("ss")
+        .args(["-ltnH", "sport = :8099"])
+        .output()
+        .unwrap();
     if !String::from_utf8_lossy(&busy.stdout).trim().is_empty() {
         eprintln!("port 8099 is busy (another bench): skipped");
         return;
@@ -419,17 +569,39 @@ fn bench_starts_llama_server_inside_a_capped_scope() {
     let label = format!("memguard-test-{}", std::process::id());
     let config = w.config(&[("memory_max", "\"2G\"")]);
     let o = Command::new(env!("CARGO_BIN_EXE_local-ai-bench"))
-        .args(["--bin", bindir.to_str().unwrap(), "--model", "x.gguf", "--label", &label, "--tests", "short", "--force"])
+        .args([
+            "--bin",
+            bindir.to_str().unwrap(),
+            "--model",
+            "x.gguf",
+            "--label",
+            &label,
+            "--tests",
+            "short",
+            "--force",
+        ])
         .env("LOCAL_AI_CONFIG", &config)
         .env("LOCAL_AI_BIN", bin())
         .output()
         .unwrap();
-    let _ = std::fs::remove_file(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("bench/logs/{label}.log")));
+    let _ = std::fs::remove_file(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("bench/logs/{label}.log")),
+    );
     let stdout = String::from_utf8_lossy(&o.stdout);
-    assert!(stdout.contains("\"error\": \"load failed\""), "{stdout} {}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        stdout.contains("\"error\": \"load failed\""),
+        "{stdout} {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     let seen = std::fs::read_to_string(&seen).unwrap();
     let lines: Vec<&str> = seen.lines().collect();
-    assert!(Regex::new(r"/local-ai-run-\d+-[0-9a-f]+\.scope$").unwrap().is_match(lines[0]), "{}", lines[0]);
+    assert!(
+        Regex::new(r"/local-ai-run-\d+-[0-9a-f]+\.scope$")
+            .unwrap()
+            .is_match(lines[0]),
+        "{}",
+        lines[0]
+    );
     assert_eq!((lines[1], lines[2]), (&*(2 * GIB).to_string(), "800"));
     assert!(lines[3].starts_with(bindir.to_str().unwrap()));
 }
@@ -444,13 +616,32 @@ fn systemd_sizes() {
         let o = cli(&config, &["__internal", name, &arg.to_string()], &[]);
         json(&o.stdout)
     };
-    assert_eq!(call("size_bytes", serde_json::json!(["38G"])), serde_json::json!(38 * GIB));
-    assert_eq!(call("size_bytes", serde_json::json!(["512m"])), serde_json::json!(512u64 << 20));
-    assert_eq!(call("size_bytes", serde_json::json!(["0"])), serde_json::json!(0));
+    assert_eq!(
+        call("size_bytes", serde_json::json!(["38G"])),
+        serde_json::json!(38 * GIB)
+    );
+    assert_eq!(
+        call("size_bytes", serde_json::json!(["512m"])),
+        serde_json::json!(512u64 << 20)
+    );
+    assert_eq!(
+        call("size_bytes", serde_json::json!(["0"])),
+        serde_json::json!(0)
+    );
     assert!(call("size_bytes", serde_json::json!(["infinity"])).is_null());
-    assert_eq!(call("size_bytes", serde_json::json!(["lots"])), serde_json::json!(false));
+    assert_eq!(
+        call("size_bytes", serde_json::json!(["lots"])),
+        serde_json::json!(false)
+    );
     let c = call("constants", serde_json::json!([]));
-    assert_eq!((c["MEMORY_MAX"].as_str().unwrap(), c["MEMORY_SWAP_MAX"].as_str().unwrap(), c["MIN_AVAILABLE_GB"].as_f64().unwrap()), ("38G", "2G", 40.0));
+    assert_eq!(
+        (
+            c["MEMORY_MAX"].as_str().unwrap(),
+            c["MEMORY_SWAP_MAX"].as_str().unwrap(),
+            c["MIN_AVAILABLE_GB"].as_f64().unwrap()
+        ),
+        ("38G", "2G", 40.0)
+    );
 }
 
 #[test]
@@ -466,7 +657,10 @@ fn bad_size_in_config_is_bad_usage() {
 
 fn install(llm_toml: &str) -> (Out, Tmp) {
     let d = Tmp::new("local-ai-install-");
-    d.write(".config/local-ai/config.toml", &format!("[llm]\ncommand = \"~/bin/llm-server\"\n{llm_toml}"));
+    d.write(
+        ".config/local-ai/config.toml",
+        &format!("[llm]\ncommand = \"~/bin/llm-server\"\n{llm_toml}"),
+    );
     let home = std::env::var("HOME").unwrap();
     let cargo_home = std::env::var("CARGO_HOME").unwrap_or(format!("{home}/.cargo"));
     let rustup_home = std::env::var("RUSTUP_HOME").unwrap_or(format!("{home}/.rustup"));
@@ -491,9 +685,21 @@ fn drop_in_takes_the_config_values() {
     let (r, d) = install("memory_max = \"20G\"\nmemory_swap_max = \"1G\"\n");
     assert_eq!(r.code, 0, "{}", r.all());
     let units = d.join(".config/systemd/user");
-    let conf = std::fs::read_to_string(units.join("local-ai-llm.service.d/memory-guard.conf")).unwrap();
-    let lines: Vec<&str> = conf.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
-    assert_eq!(lines, ["[Service]", "MemoryMax=20G", "MemorySwapMax=1G", "OOMScoreAdjust=800"]);
+    let conf =
+        std::fs::read_to_string(units.join("local-ai-llm.service.d/memory-guard.conf")).unwrap();
+    let lines: Vec<&str> = conf
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "[Service]",
+            "MemoryMax=20G",
+            "MemorySwapMax=1G",
+            "OOMScoreAdjust=800"
+        ]
+    );
     let unit = std::fs::read_to_string(units.join("local-ai-llm.service")).unwrap();
     assert!(unit.contains(&format!("ExecStart={}/bin/llm-server", d.path().display())));
     assert!(unit.contains("TimeoutStopSec=150"));
@@ -505,7 +711,10 @@ fn defaults_match_the_stopgap() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (r, d) = install("");
     assert_eq!(r.code, 0, "{}", r.all());
-    let conf = std::fs::read_to_string(d.join(".config/systemd/user/local-ai-llm.service.d/memory-guard.conf")).unwrap();
+    let conf = std::fs::read_to_string(
+        d.join(".config/systemd/user/local-ai-llm.service.d/memory-guard.conf"),
+    )
+    .unwrap();
     for line in ["MemoryMax=38G", "MemorySwapMax=2G", "OOMScoreAdjust=800"] {
         assert!(conf.lines().any(|l| l == line), "{line}");
     }
@@ -517,5 +726,8 @@ fn bad_size_stops_the_install() {
     let (r, d) = install("memory_max = \"38 gigs\"\n");
     assert_eq!(r.code, 1);
     assert!(r.stdout.contains("is not a systemd size"));
-    assert!(!d.join(".config/systemd/user/local-ai-llm.service.d").exists());
+    assert!(
+        !d.join(".config/systemd/user/local-ai-llm.service.d")
+            .exists()
+    );
 }
