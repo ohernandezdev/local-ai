@@ -125,6 +125,7 @@ managed 61.5 tok/s at 32k on the same box; the Unsloth build's banded flash atte
 
 `docs/QWEN4-STRATA.md`: Qwen4-35B-A3B (and an abliterated build) on Strata 0.2.29 with the DFlash2 drafter on the same
 PC, ~1.5x the decode speed of Strata 0.2.28 + MTP (about 250 and 237 tok/s against 167 and 151, measured back to back).
+It also covers serving a third build, sergiogmn's Qwen4-35B-A3B-Cyber, after converting its GGUF with Strata's own tools.
 
 ## Tests
 
