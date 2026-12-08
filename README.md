@@ -13,7 +13,8 @@ local-ai run -- llama-server -m model.gguf   # a model by hand, under the same R
 local-ai down            # free the GPU
 ```
 
-Python 3.11+ standard library only. Linux with systemd (user units) and an NVIDIA GPU (`nvidia-smi`).
+A single Rust binary (no Python needed to run it). Linux with systemd (user units) and an NVIDIA GPU
+(`nvidia-smi`). Building needs a Rust toolchain (stable, edition 2024: https://rustup.rs).
 
 ## Why
 
@@ -25,12 +26,14 @@ other, so exactly one owns the GPU, and gives humans a dashboard and agents a JS
 
 ```
 git clone https://github.com/ohernandezdev/local-ai && cd local-ai
-./install.sh                         # links ~/.local/bin/local-ai, creates ~/.config/local-ai/config.toml, renders units
+./install.sh                         # cargo build --release, links ~/.local/bin/local-ai -> target/release/local-ai,
+                                     # creates ~/.config/local-ai/config.toml, renders units
 $EDITOR ~/.config/local-ai/config.toml
 local-ai help
 ```
 
-Nothing starts at boot; nothing needs root.
+Nothing starts at boot; nothing needs root. After a `git pull`, re-run `./install.sh` (or `cargo build --release`):
+the link points at the build in `target/release`.
 
 ## What you configure
 
@@ -55,9 +58,10 @@ Nothing starts at boot; nothing needs root.
 | `test [svc] [--json]` | end-to-end: a real completion with tok/s, ComfyUI stats, a Firecrawl scrape; exit 1 on failure |
 | `gpu [--json]` | VRAM, temperature, power, GPU processes |
 | `logs <svc> [-f]` | journal / docker compose logs |
-| `monitor` | curses dashboard; `--once`, `--json` snapshot, `--watch` NDJSON events for agents |
+| `monitor` | terminal dashboard (q quits, l toggles the log); `--once`, `--json` snapshot, `--watch` NDJSON events for agents |
 
-Exit codes: 0 ok, 1 failure, 2 bad usage, 3 refused by the memory guard.
+Exit codes: 0 ok, 1 failure, 2 bad usage, 3 refused by the memory guard, 130 interrupted (Ctrl-C);
+`run` exits with the command's own code.
 
 ## Memory guard
 
@@ -121,11 +125,14 @@ managed 61.5 tok/s at 32k on the same box; the Unsloth build's banded flash atte
 ## Tests
 
 ```
-python3 -m unittest discover -s tests -v
+cargo test                                  # unit tests: output formats, journal parsing on real llama.cpp lines, render
+cargo build --release
+python3 -m unittest discover -s tests -v    # the CLI end to end ($LOCAL_AI_BIN, default target/release/local-ai)
+cargo clippy -- -D warnings && cargo fmt --check
 ```
 
-They need no GPU and no running service: CLI behaviour against a temporary config, and the monitor's parser against
-real llama.cpp journal lines. `tests/test_memguard.py` exercises the memory guard on the real mechanisms with a
+They need no GPU and no running service: the binary against a temporary config (a fake `nvidia-smi` on `PATH` where
+GPU output matters), and the monitor's parser against real llama.cpp journal lines. `tests/test_memguard.py` exercises the memory guard on the real mechanisms with a
 systemd user manager: a Python memory hog is OOM-killed inside its `local-ai run` scope while the shell that started
 it survives, a renamed `sleep` called `llama-server` triggers the duplicate refusal, a threshold above the real free
 RAM triggers the RAM refusal, and `install.sh` renders the drop-in in a throwaway `$HOME`. They use test-only unit

@@ -39,3 +39,5 @@ local-ai run -- llama-server -m M.gguf --port 8099   # a model by hand, capped (
 ```
 
 If a command fails, `local-ai logs <service>` shows why; report the error line instead of retrying blindly.
+Exit codes: 0 ok, 1 failure, 2 bad usage, 3 refused by the memory guard, 130 interrupted; `run` returns the
+command's own code (137 after an OOM kill).
