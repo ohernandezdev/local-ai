@@ -1,11 +1,15 @@
 # Rendered by install.sh. Not enabled at boot: started on demand with `local-ai up llm`.
+# The RAM cap lives in the drop-in local-ai-llm.service.d/memory-guard.conf (also rendered by install.sh).
 [Unit]
-Description=local-ai: llama.cpp router
+Description=local-ai: LLM endpoint
 Conflicts=@COMFY_UNIT@
 
 [Service]
 ExecStart=@LLM_COMMAND@
 Restart=on-failure
 RestartSec=3
-TimeoutStopSec=30
+# A dispatcher in front of the router may wait for in-flight requests before stopping an engine.
+TimeoutStopSec=150
 KillMode=control-group
+# Engines that use real-time threads (Strata) need it; harmless otherwise.
+LimitRTTIME=infinity

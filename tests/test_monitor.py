@@ -67,7 +67,11 @@ class RenderTest(unittest.TestCase):
                      "slot": {"is_processing": True, "id_task": 1, "n_ctx": 262144, "n_prompt_tokens": 50000,
                               "n_prompt_tokens_cache": 47000, "n_prompt_tokens_processed": 3000}},
              "comfy": None, "live": {"phase": "gen", "n_gen": 10, "tg": 80.0}, "requests": [], "log": ["a", "b"],
-             "moe_cache_mib": 7759}
+             "moe_cache_mib": 7759,
+             "memory": {"llm": {"unit": "local-ai-llm.service", "active": True, "current_bytes": 31 * 2 ** 30,
+                                "max_bytes": 38 * 2 ** 30, "swap_current_bytes": 0, "swap_max_bytes": 2 * 2 ** 30,
+                                "description": "local-ai: LLM endpoint"},
+                        "runs": [], "available_bytes": 20 * 2 ** 30, "total_bytes": 59 * 2 ** 30}}
         s.update(over)
         return s
 
@@ -77,6 +81,16 @@ class RenderTest(unittest.TestCase):
         text = "\n".join(t for t, _ in rows)
         self.assertIn("generating", text)
         self.assertIn("94%", text)  # 47000/50000 cache share
+
+    def test_memory_row_shows_the_llm_cgroup_against_its_cap(self):
+        text = "\n".join(t for t, _ in mon.frame_lines(self.snapshot(), 120, 40, False))
+        self.assertIn("31.0/38.0 GiB cap · swap 0.0/2.0 GiB", text)
+        self.assertIn("20.0 of 59.0 GiB available", text)
+        mem = self.snapshot()["memory"]
+        mem["llm"]["max_bytes"] = None
+        self.assertIn("NO CAP", mon.fmt_mem(mem["llm"]))
+        mem["llm"].update(active=False, current_bytes=None, max_bytes=38 * 2 ** 30)
+        self.assertEqual(mon.fmt_mem(mem["llm"]), "RAM cap 38.0 GiB · swap cap 2.0 GiB")
 
     def test_everything_down(self):
         down = {"state": "inactive", "healthy": False, "uptime_s": None}

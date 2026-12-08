@@ -15,6 +15,14 @@ description: Start, stop, switch and inspect the local AI services on this machi
 - Leave the machine as you found it: restore the state from that first `status --json` when your task is done.
 - The router loads a model on first request; `local-ai load <model>` loads it ahead of time. Model ids come from
   `local-ai models`.
+- RAM is the other shared resource: one LLM at a time, always under a cap. Never start `llama-server`, `strata` or a
+  benchmark that loads a model straight from your shell: a model outside a cap lives in your terminal's cgroup, and
+  if it exhausts RAM systemd-oomd kills that whole cgroup, which is the user's IDE and every agent in it. Use
+  `local-ai run -- <command>` (its own systemd scope with the service's RAM cap; past it only that command dies).
+- `up llm`, `load` and `run` refuse (exit 3) while another LLM process runs or free RAM is below `min_available_gb`.
+  The message names the process and the command that stops it. Do not stop a process you did not start, and do not
+  add `--force` on your own: report the refusal to the user. `local-ai status --json` shows `memory` (RAM available,
+  `local-ai run` scopes, LLMs outside the service) and the service's RAM against its cap.
 
 ## Typical flows
 
@@ -27,6 +35,7 @@ local-ai up comfy                       # then run a pipeline command from `loca
 local-ai test --json                    # end-to-end check of whatever is running
 local-ai monitor --watch                # NDJSON: state changes, model loads, each finished request
 local-ai down                           # free the GPU
+local-ai run -- llama-server -m M.gguf --port 8099   # a model by hand, capped (bench/bench.py does it for you)
 ```
 
 If a command fails, `local-ai logs <service>` shows why; report the error line instead of retrying blindly.

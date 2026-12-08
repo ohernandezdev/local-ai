@@ -9,6 +9,7 @@ local-ai load my-model   # load a model now instead of on first request
 local-ai up comfy        # switch the GPU to image/video: the LLM stops automatically
 local-ai monitor         # live dashboard: prompt size, cache hit %, tok/s per request, GPU, logs
 local-ai status --json   # state for agents
+local-ai run -- llama-server -m model.gguf   # a model by hand, under the same RAM cap as the service
 local-ai down            # free the GPU
 ```
 
@@ -36,7 +37,8 @@ Nothing starts at boot; nothing needs root.
 `config.example.toml` documents every key. In short:
 
 - `[llm]` the command that runs `llama-server` in **router mode** (`--models-preset`), its port, and the preset file.
-  `presets/models.ini` is a measured example (Inkling 2 Mini, 256k context, 16 GB).
+  `presets/models.ini` is a measured example (Inkling 2 Mini, 256k context, 16 GB). Also the memory guard:
+  `memory_max`, `memory_swap_max`, `min_available_gb` (below).
 - `[comfy]` the command that runs ComfyUI and its models folder.
 - `[firecrawl]` optional self-hosted Firecrawl (Docker Compose).
 - `[[pipelines]]` the image/video scripts you use, so `local-ai models` can list them with the exact command.
@@ -49,12 +51,50 @@ Nothing starts at boot; nothing needs root.
 | `status [--json]` | services, URLs, loaded model, GPU summary |
 | `models [--json]` | router presets with size and state, pipelines, model files |
 | `load <model>` / `unload [model]` | router model control (waits for the async unload before loading the next) |
+| `run [--force] [--] <cmd...>` | run a model by hand (a bench, `strata`, `llama-server`) in its own systemd scope under the LLM RAM cap; exit code is the command's |
 | `test [svc] [--json]` | end-to-end: a real completion with tok/s, ComfyUI stats, a Firecrawl scrape; exit 1 on failure |
 | `gpu [--json]` | VRAM, temperature, power, GPU processes |
 | `logs <svc> [-f]` | journal / docker compose logs |
 | `monitor` | curses dashboard; `--once`, `--json` snapshot, `--watch` NDJSON events for agents |
 
-Exit codes: 0 ok, 1 failure, 2 bad usage.
+Exit codes: 0 ok, 1 failure, 2 bad usage, 3 refused by the memory guard.
+
+## Memory guard
+
+A big MoE model keeps most of its experts in system RAM (Qwen4-35B-A3B on Strata: ~29-33 GB of 64). Two of them, or
+one started next to a busy desktop, push the machine into swap until the kernel or systemd-oomd kills something, and
+that something can be your terminal or IDE. The rule: **one LLM at a time, always inside a RAM cap**.
+
+| Layer | What it does | Default |
+|---|---|---|
+| Cap | The LLM service and everything it starts (llama.cpp router children, Strata engines) share one cgroup with `MemoryMax`, `MemorySwapMax` and `OOMScoreAdjust=800`; `local-ai run` gives a manual command its own transient scope with the same caps. Past the cap the kernel kills a process **in that cgroup only**. `--force` never lifts it. | `memory_max = "38G"`, `memory_swap_max = "2G"` |
+| One LLM | `up llm`, `load` and `run` refuse to start a model while a `llama-server`, `strata`, `strata-host` or `strata-vision` of yours runs outside the service, in any cgroup. `run` also refuses while the service itself has a model loaded. The refusal names each PID, its cgroup or workspace, and the command that stops it. | always on |
+| Free RAM | The same commands refuse when `MemAvailable` is below the threshold, showing the numbers and the top three RAM users. | `min_available_gb = 40` (GiB; `0` turns it off) |
+
+`status` and `monitor` show the LLM cgroup's RAM against its cap, each `local-ai run` scope, LLMs running outside
+the service, and the RAM available. A cap of `infinity` (or no drop-in) shows as `NO CAP`.
+
+```
+local-ai run -- ~/llama.cpp/llama-server -m model.gguf --port 8099   # by hand, capped
+local-ai run --force -- ...      # start despite a refusal (warns); the cap still applies
+local-ai load my-model --force   # same for the service
+```
+
+The service's cap is a drop-in that `install.sh` renders from the config:
+`~/.config/systemd/user/local-ai-llm.service.d/memory-guard.conf`. Change the config and re-run `./install.sh`.
+`local-ai status` reads the cap in force from the kernel (`memory.max` of the running cgroup) and says when it differs
+from the config; `local-ai restart llm` applies a new cap for sure.
+
+**Override or roll back**
+
+- One start despite a refusal: add `--force`.
+- Turn the free-RAM check off: `min_available_gb = 0`.
+- Lift the cap: `memory_max = "infinity"` and `memory_swap_max = "infinity"`, then `./install.sh`. To drop it right
+  away instead: `rm ~/.config/systemd/user/local-ai-llm.service.d/memory-guard.conf && systemctl --user daemon-reload`
+  (the next `./install.sh` puts it back from the config).
+- A model started without `local-ai run` (a plain shell, an agent's terminal) has no cap and lives in that terminal's
+  cgroup: if it exhausts RAM, systemd-oomd may kill the whole terminal or IDE with it. Start models by hand only with
+  `local-ai run`.
 
 ### The monitor
 
@@ -66,11 +106,12 @@ MoE expert cache size, and a table of recent requests (prompt, cache %, prefill 
 ## For agents
 
 `skills/local-ai/SKILL.md` is an Agent Skill (Claude Code: `~/.claude/skills/`, pi: `~/.agents/skills/`). It tells the
-agent that the GPU has one owner, to check `status --json` before switching, and to restore the previous state.
+agent that the GPU has one owner, to check `status --json` before switching, to restore the previous state, and to
+start any model by hand only through `local-ai run`.
 
 ## Benchmarks behind the preset
 
-`bench/bench.py` measures through the real API (short decode, 85k-token prefill + decode, a 213k-token needle test).
+`bench/bench.py` measures through the real API (its `llama-server` runs under `local-ai run`) (short decode, 85k-token prefill + decode, a 213k-token needle test).
 Results for Inkling 2 Mini on an RTX 5080 16 GB + Ryzen 7 9800X3D + 64 GB RAM are in `docs/RESULTS.md`. Headline:
 **~93 tok/s decode on a short prompt with the 256k context loaded** (~69 tok/s at 85k tokens of depth), ~1600 tok/s
 prefill, needle retrieved at 213k tokens. Mainline llama.cpp
@@ -84,7 +125,11 @@ python3 -m unittest discover -s tests -v
 ```
 
 They need no GPU and no running service: CLI behaviour against a temporary config, and the monitor's parser against
-real llama.cpp journal lines.
+real llama.cpp journal lines. `tests/test_memguard.py` exercises the memory guard on the real mechanisms with a
+systemd user manager: a Python memory hog is OOM-killed inside its `local-ai run` scope while the shell that started
+it survives, a renamed `sleep` called `llama-server` triggers the duplicate refusal, a threshold above the real free
+RAM triggers the RAM refusal, and `install.sh` renders the drop-in in a throwaway `$HOME`. They use test-only unit
+names and their own `$LOCAL_AI_CONFIG`, never load a model and never touch the real service.
 
 ## License
 

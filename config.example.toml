@@ -9,6 +9,12 @@ unit = "local-ai-llm.service"
 command = "~/llm/llm-server"
 models_ini = "~/llm/models.ini"        # router presets; see presets/models.ini
 default_model = ""                     # used by `local-ai test`; empty = first preset
+# Memory guard (README "Memory guard"). Sizes use systemd's syntax, 1024-based: "38G", "512M", "0", "infinity".
+# The cap applies to the service and everything it starts (install.sh renders it as a systemd drop-in; re-run
+# install.sh after changing it) and to each `local-ai run`. Past it the kernel kills the LLM, not the desktop.
+memory_max = "38G"                     # a 35B-A3B MoE on a 16 GB card holds ~29-33 GB of RAM
+memory_swap_max = "2G"
+min_available_gb = 40                  # GiB of MemAvailable needed to start a model; 0 turns the check off
 
 [comfy]
 port = 8188
