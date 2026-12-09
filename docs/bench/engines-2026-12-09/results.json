@@ -1,5 +1,0 @@
-{
-  "basalt": {"decode": {"short_chat": 284.0, "code": 347.3, "long_answer": 275.6, "edit": 545.1}, "prefill": 18372, "prefill_s": 1.09, "ram": 26.4, "vram": 14.9},
-  "strata": {"decode": {"short_chat": 245.6, "code": 280.7, "long_answer": 222.5, "edit": 410.7}, "prefill": 7075, "prefill_s": 2.83, "ram": 34.3, "vram": 15.2},
-  "ollama": {"decode": {"short_chat": 69.1, "code": 63.6, "long_answer": 43.7, "edit": 49.7}, "prefill": 729, "prefill_s": 27.45, "ram": 22.0, "vram": 15.2}
-}
