@@ -109,7 +109,30 @@ LD_LIBRARY_PATH=~/tools/strata/q4lite-0.1.77 local-ai run -- bin/basalt serve \
   --alias x --host 127.0.0.1 --port 8094 --kv int8 --max-context 262144
 ```
 
+## Serving it as the default (2026-12-09)
+On this PC the abliterated pack is now the default model behind `llm-dispatch` (machine-specific, not in this repo):
+`qwen4-35b-a3b-abliterated` and any request without `"model"` start it; `qwen4-35b-a3b` and `-cyber` stay on Strata.
+Flags, each checked before the switch:
+
+| Flag | Why | Checked |
+|---|---|---|
+| `--kv int8 --max-context 524288` | The Strata route served 512k (YaRN x2); Qwen4 is 1M native on Basalt | a 477,821-token prompt read in 36 s, right answer; RSS 26.5 GB, VRAM 14.8 GB |
+| `--reasoning-effort xhigh` | Same default effort as the Strata routes | `none` there turns thinking off for requests that name no effort, so the entry default is applied |
+| `--vision dynamic` | Image input, as the Strata route had | a red PNG is answered "Red" |
+| `--alias qwen4-35b-a3b-abliterated` | The model name clients see | no name rewrite needed |
+
+One thing differs from Strata when a dispatcher stops it: Basalt's Python server and its engine (`bin/basalt --serve`)
+sit in separate process groups of one session, so killing the server's group leaves the engine alive for a few seconds,
+holding ~27 GB of RAM while the next engine starts. A dispatcher must wait for the whole session to end.
+Two more from a red-team run against the switch (6 concurrent clients for 3 minutes, ~16 engine switches, never two
+engines alive): Basalt's `/v1/models` answers ~9 s before the weights are loaded, so readiness is `GET /health` with
+`"loaded": true`; and when its engine is killed, Basalt's server restarts it by itself (the next request answered after
+8 s).
+
+E2E through :8080 after the switch, all passing: no-model default (thinks by default), streaming, `/v1/messages`,
+`/v1/responses`, `/v1/completions`, image input, switches abliterated -> stock -> Cyber -> abliterated with exactly one
+engine alive after each, unknown id 404, `local-ai test`, and Firecrawl's container reaching the model.
+
 ## Not measured
 - The Cyber build on Basalt: no Basalt pack exists for it.
-- Vision, tools and long context past the 20k prefill on Basalt.
-- Production still runs on Strata; Basalt is installed alongside it.
+- Tool calls on Basalt.
