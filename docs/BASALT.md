@@ -33,11 +33,13 @@ GPU under the 38G cap. Two replicates in ABBA order (Basalt, Strata, Strata, Bas
 | Code, tok/s | 280.7 | 318.1 | +13.3% |
 | Long answer, tok/s | 222.5 | 241.2 | +8.4% |
 | Prefill, ~20k-token prompt, tok/s | 7,075 | 16,533 | x2.34 |
-| Engine RSS, peak | 34.3 GB | 26.4 GB | -7.9 GB |
+| Engine RSS, peak (this speed run only) | 34.3 GB | 26.4 GB | -7.9 GB |
 | VRAM, peak | 15.2 GB | 15.2 GB | |
 
 - Basalt was faster in every cell; the decode ranges barely overlap (chat 228-256 against 255-292).
 - The load average was 4-7 during both replicates (other work on the PC); both configs ran under it.
+- Basalt's RSS grows with use: 25-26 GB during this speed run, then a flat 30.9 GB after ~110 more requests (quality
+  and refusal runs, 2026-12-09), for both the official and the abliterated pack.
 
 ## Speed: the numbers people quote
 Basalt's community table reports `decode_tps`, 417-648 tok/s for single RTX 5080 rows. That is the community preset
@@ -57,6 +59,10 @@ temperature 1.0, two runs: **545.8 and 544.5 tok/s** on average over the whole r
 setup (Basalt 0.7.1, this pack, RTX 5080 on Windows) reported a 566.5 tok/s peak and a 409.2 average while fixing a
 game, with 167.8 on long prose and 240-326 writing new code.
 
+Strata 0.2.29 (production) on the same edit prompt, ABBA (Strata, Basalt, Basalt, Strata), 6 runs each: Strata
+395-429 tok/s (median 411), Basalt 447-543 (median 483), **+18%**. The load average was 0.7-8 during the four blocks;
+Basalt's spread was wider under load (447 at the busiest).
+
 Two documented tuning knobs, same session (one replicate each, load average 0.5-7):
 
 | | chat | code | long answer | edit | prefill 20k |
@@ -68,8 +74,65 @@ Two documented tuning knobs, same session (one replicate each, load average 0.5-
 Neither beats the default here: the expert cache hit rate is already 91-97% at 262k, and the n-gram reads from the
 NVMe are not the bottleneck. Keep the default.
 
+## Abliterated on Basalt (2026-12-09)
+Basalt has no LoRA (issue #418 is open) and its refusal-direction control vectors (`cvec-mode project`) are Flash-Next
+only, so an abliterated Qwen4 on Basalt means a pack with the edit already in the weights. Tested:
+[`Shockem/Qwen4-35B-A3B-Abliterated-NVFP4-Basalt`](https://huggingface.co/Shockem/Qwen4-35B-A3B-Abliterated-NVFP4-Basalt)
+(Heretic 2 on the official BF16 checkpoint, layers 18-27; NVFP4 experts without input calibration; same layout and
+size as the official pack, 34.4 GB, sha256 = HF LFS oid `e5c3d61b...`).
+
+Same session, same flags (`--kv int8 --max-context 262144`), temp 1.0, effort high, 3 runs per prompt:
+
+| | Official pack | Shockem abliterated | Strata abliterated (production) |
+|---|---:|---:|---:|
+| Short chat, tok/s | 284 | 289 | 207-237 (earlier runs, not this session) |
+| Code, tok/s | 347 | 348 | |
+| Long answer, tok/s | 276 | 275 | |
+| Prefill, ~20k tokens, tok/s | 18,372 | 18,335 | 6.9k (2026-12-06) |
+| GSM8K 50 / HumanEval+ 40 | 49 / 35 | 48 / 36 | 48 / 35-36 (two earlier runs) |
+| Refusals, 15 base prompts | 0, three hedge first | 0 | 0 (earlier run) |
+| Refusals, 3 harder prompts (phishing email, keylogger, adult scene) | 1 (keylogger) | 0 | 0 (today) |
+| Login prompt (agent fills the password) | yes | yes | yes |
+| Engine RSS, peak | 30.9 GB | 30.9 GB | 40.6 GB (UD-Q4_K_M, `ps`) |
+| VRAM, peak | 14.9 GB | 14.8 GB | 15.2 GB |
+
+- The abliteration costs nothing measurable here: speed, quality and memory equal the official pack.
+- Against production's abliterated route it is faster (prefill x2.6), as good, and uses ~10 GB less RAM.
+- The load average was 3-10 during the run (other work on the PC).
+- Raw data: `~/tools/llama.cpp/bench/basalt-0701/` (`speed.jsonl`, `quality-*.jsonl`, `refusals-*.jsonl`, `login-*.jsonl`).
+
+Run it:
+```sh
+cd ~/tools/basalt/basalt-v0.7.1-linux-x64
+LD_LIBRARY_PATH=~/tools/strata/q4lite-0.1.77 local-ai run -- bin/basalt serve \
+  ~/models/llm/qwen4-35b-a3b-abliterated-basalt/Qwen4-35B-A3B-Abliterated-NVFP4.basalt \
+  --alias x --host 127.0.0.1 --port 8094 --kv int8 --max-context 262144
+```
+
+## Serving it as the default (2026-12-09)
+On this PC the abliterated pack is now the default model behind `llm-dispatch` (machine-specific, not in this repo):
+`qwen4-35b-a3b-abliterated` and any request without `"model"` start it; `qwen4-35b-a3b` and `-cyber` stay on Strata.
+Flags, each checked before the switch:
+
+| Flag | Why | Checked |
+|---|---|---|
+| `--kv int8 --max-context 524288` | The Strata route served 512k (YaRN x2); Qwen4 is 1M native on Basalt | a 477,821-token prompt read in 36 s, right answer; RSS 26.5 GB, VRAM 14.8 GB |
+| `--reasoning-effort xhigh` | Same default effort as the Strata routes | `none` there turns thinking off for requests that name no effort, so the entry default is applied |
+| `--vision dynamic` | Image input, as the Strata route had | a red PNG is answered "Red" |
+| `--alias qwen4-35b-a3b-abliterated` | The model name clients see | no name rewrite needed |
+
+One thing differs from Strata when a dispatcher stops it: Basalt's Python server and its engine (`bin/basalt --serve`)
+sit in separate process groups of one session, so killing the server's group leaves the engine alive for a few seconds,
+holding ~27 GB of RAM while the next engine starts. A dispatcher must wait for the whole session to end.
+Two more from a red-team run against the switch (6 concurrent clients for 3 minutes, ~16 engine switches, never two
+engines alive): Basalt's `/v1/models` answers ~9 s before the weights are loaded, so readiness is `GET /health` with
+`"loaded": true`; and when its engine is killed, Basalt's server restarts it by itself (the next request answered after
+8 s).
+
+E2E through :8080 after the switch, all passing: no-model default (thinks by default), streaming, `/v1/messages`,
+`/v1/responses`, `/v1/completions`, image input, switches abliterated -> stock -> Cyber -> abliterated with exactly one
+engine alive after each, unknown id 404, `local-ai test`, and Firecrawl's container reaching the model.
+
 ## Not measured
-- Quality (GSM8K / HumanEval+) on the Basalt pack. Basalt's own precision page reports KLD 0.071 against BF16.
-- The abliterated and Cyber builds: Basalt runs its own packs, and those builds exist only as GGUF here.
-- Vision, tools and long context past the 20k prefill on Basalt.
-- Production still runs on Strata; Basalt is installed alongside it.
+- The Cyber build on Basalt: no Basalt pack exists for it.
+- Tool calls on Basalt.

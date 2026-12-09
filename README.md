@@ -128,7 +128,8 @@ PC, ~1.5x the decode speed of Strata 0.2.28 + MTP (about 250 and 237 tok/s again
 It also covers serving a third build, sergiogmn's Qwen4-35B-A3B-Cyber, after converting its GGUF with Strata's own tools.
 
 `docs/BASALT.md`: the same model on [Basalt](https://github.com/jesdga95/basalt) 0.7.1 with its NVFP4 pack, against
-production Strata: +8 to +13% decode at temperature 1.0, 2.3x prefill, ~8 GB less RAM.
+production Strata: +8 to +13% decode at temperature 1.0, 2.3x prefill, ~8 GB less RAM. An abliterated Basalt pack
+measured the same as the official one (0 refusals of 18, GSM8K 48/50), and on this PC it is now the default model.
 
 ## Tests
 
