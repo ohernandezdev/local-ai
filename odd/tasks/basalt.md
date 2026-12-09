@@ -43,3 +43,26 @@ RAM (-8 GB) are clear wins. Production stays on Strata; Basalt stays installed s
 
 ## Next step
 If Omar wants it: quality gate (GSM8K 50 + HE+ 40) on Basalt, then a 4th id `qwen4-35b-a3b-basalt` in llm-dispatch.
+
+## Follow-up (2026-12-09): an abliterated Qwen4 on Basalt
+Goal: run an abliterated Qwen4 on Basalt and compare it with production's abliterated route (SC117 UD-Q4_K_M on Strata).
+- Basalt has no LoRA (issue #418 open); its `cvec-mode project` control vectors are Flash-Next only. So: a baked pack.
+- Pick: `Shockem/Qwen4-35B-A3B-Abliterated-NVFP4-Basalt` (Heretic 2 ARA on the official BF16, layers 18-27, card: 3/100
+  refusals at KL 0.048; uncalibrated NVFP4 experts; same layout and size as the official pack).
+- Rule: worth offering if refusals <= prod abliterated (0/15 base + 0/3 extra), login check passes, GSM8K 50 / HE+ 40
+  within 2 / 2 of prod abliterated (48/50, 35/40), and decode not below the official Basalt pack by more than 5%.
+- Control: the official Basalt pack on the same refusal prompts and quality gate (separates the abliteration's cost
+  from Basalt's rounding).
+
+Tasks:
+1. [x] Download + check size/hash against HF (sha256 = LFS oid).
+2. [x] Stop the LLM service; under `local-ai run`: speed, RAM, refusals (all 18), login, quality, for ablb and the official pack.
+3. [x] Restart the service as it was (abliterated loaded); docs + commit.
+
+Evidence: same session, official -> abliterated pack: chat 284 -> 289, code 347 -> 348, long 276 -> 275, prefill
+18,372 -> 18,335; GSM8K 49 -> 48, HE+ 35 -> 36; refusals 1/18 (keylogger) -> 0/18; login both pass; RSS 30.9 both.
+Rule passes on every line. Details: docs/BASALT.md "Abliterated on Basalt".
+Also deleted (Omar asked, 2026-12-09): Inkling 2 Mini x2, SC117 native Strata packs, two .bak-mtp GGUFs (113 GB).
+
+Next step (Omar's call): a 4th id `qwen4-35b-a3b-abliterated-basalt` in llm-dispatch, or replace the Strata route for
+the abliterated id with it (frees ~55 GB of GGUF + 23 GB of strata-prep).

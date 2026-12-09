@@ -33,11 +33,13 @@ GPU under the 38G cap. Two replicates in ABBA order (Basalt, Strata, Strata, Bas
 | Code, tok/s | 280.7 | 318.1 | +13.3% |
 | Long answer, tok/s | 222.5 | 241.2 | +8.4% |
 | Prefill, ~20k-token prompt, tok/s | 7,075 | 16,533 | x2.34 |
-| Engine RSS, peak | 34.3 GB | 26.4 GB | -7.9 GB |
+| Engine RSS, peak (this speed run only) | 34.3 GB | 26.4 GB | -7.9 GB |
 | VRAM, peak | 15.2 GB | 15.2 GB | |
 
 - Basalt was faster in every cell; the decode ranges barely overlap (chat 228-256 against 255-292).
 - The load average was 4-7 during both replicates (other work on the PC); both configs ran under it.
+- Basalt's RSS grows with use: 25-26 GB during this speed run, then a flat 30.9 GB after ~110 more requests (quality
+  and refusal runs, 2026-12-09), for both the official and the abliterated pack.
 
 ## Speed: the numbers people quote
 Basalt's community table reports `decode_tps`, 417-648 tok/s for single RTX 5080 rows. That is the community preset
@@ -72,8 +74,42 @@ Two documented tuning knobs, same session (one replicate each, load average 0.5-
 Neither beats the default here: the expert cache hit rate is already 91-97% at 262k, and the n-gram reads from the
 NVMe are not the bottleneck. Keep the default.
 
+## Abliterated on Basalt (2026-12-09)
+Basalt has no LoRA (issue #418 is open) and its refusal-direction control vectors (`cvec-mode project`) are Flash-Next
+only, so an abliterated Qwen4 on Basalt means a pack with the edit already in the weights. Tested:
+[`Shockem/Qwen4-35B-A3B-Abliterated-NVFP4-Basalt`](https://huggingface.co/Shockem/Qwen4-35B-A3B-Abliterated-NVFP4-Basalt)
+(Heretic 2 on the official BF16 checkpoint, layers 18-27; NVFP4 experts without input calibration; same layout and
+size as the official pack, 34.4 GB, sha256 = HF LFS oid `e5c3d61b...`).
+
+Same session, same flags (`--kv int8 --max-context 262144`), temp 1.0, effort high, 3 runs per prompt:
+
+| | Official pack | Shockem abliterated | Strata abliterated (production) |
+|---|---:|---:|---:|
+| Short chat, tok/s | 284 | 289 | 207-237 (earlier runs, not this session) |
+| Code, tok/s | 347 | 348 | |
+| Long answer, tok/s | 276 | 275 | |
+| Prefill, ~20k tokens, tok/s | 18,372 | 18,335 | 6.9k (2026-12-06) |
+| GSM8K 50 / HumanEval+ 40 | 49 / 35 | 48 / 36 | 48 / 35-36 (two earlier runs) |
+| Refusals, 15 base prompts | 0, three hedge first | 0 | 0 (earlier run) |
+| Refusals, 3 harder prompts (phishing email, keylogger, adult scene) | 1 (keylogger) | 0 | 0 (today) |
+| Login prompt (agent fills the password) | yes | yes | yes |
+| Engine RSS, peak | 30.9 GB | 30.9 GB | 40.6 GB (UD-Q4_K_M, `ps`) |
+| VRAM, peak | 14.9 GB | 14.8 GB | 15.2 GB |
+
+- The abliteration costs nothing measurable here: speed, quality and memory equal the official pack.
+- Against production's abliterated route it is faster (prefill x2.6), as good, and uses ~10 GB less RAM.
+- The load average was 3-10 during the run (other work on the PC).
+- Raw data: `~/tools/llama.cpp/bench/basalt-0701/` (`speed.jsonl`, `quality-*.jsonl`, `refusals-*.jsonl`, `login-*.jsonl`).
+
+Run it:
+```sh
+cd ~/tools/basalt/basalt-v0.7.1-linux-x64
+LD_LIBRARY_PATH=~/tools/strata/q4lite-0.1.77 local-ai run -- bin/basalt serve \
+  ~/models/llm/qwen4-35b-a3b-abliterated-basalt/Qwen4-35B-A3B-Abliterated-NVFP4.basalt \
+  --alias x --host 127.0.0.1 --port 8094 --kv int8 --max-context 262144
+```
+
 ## Not measured
-- Quality (GSM8K / HumanEval+) on the Basalt pack. Basalt's own precision page reports KLD 0.071 against BF16.
-- The abliterated and Cyber builds: Basalt runs its own packs, and those builds exist only as GGUF here.
+- The Cyber build on Basalt: no Basalt pack exists for it.
 - Vision, tools and long context past the 20k prefill on Basalt.
 - Production still runs on Strata; Basalt is installed alongside it.
