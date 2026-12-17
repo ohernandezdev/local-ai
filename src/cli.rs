@@ -297,7 +297,44 @@ fn gpu_jobs(cfg: &Config) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Refuse (exit 1) to stop or restart a ComfyUI that runs a test's launch while another session holds the GPU lock:
+/// it is that test's render. `want`: the launch the caller asks ComfyUI to run (the same one changes nothing).
+fn guard_test_comfy(cfg: &Config, want: Option<&Launch>, force: bool, action: &str) {
+    let svc = cfg.svc("comfy");
+    if force || !svc.has_unit() || system::unit_active(svc) != Some(true) {
+        return;
+    }
+    let Some(was) = comfy::current(svc.unit_arg()) else {
+        return;
+    };
+    if Some(&was) == want {
+        return;
+    }
+    if let Some(lock) = &cfg.gpu_lock
+        && job::lock_held(lock)
+        && !job::held_by_caller(lock)
+    {
+        die(
+            &format!(
+                "comfy runs a test's launch ({}) and another session holds the GPU lock {}: {action} would kill \
+                 that test's work. Wait for the lock, or pass --force",
+                was.describe(),
+                lock.display()
+            ),
+            1,
+        );
+    }
+}
+
 fn cmd_up(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launch>) {
+    // before anything is stopped: starting the LLM or another ComfyUI launch ends a test's ComfyUI
+    for name in expand(cfg, target, "llm") {
+        match name.as_str() {
+            "comfy" => guard_test_comfy(cfg, launch, force, "restarting it"),
+            "llm" => guard_test_comfy(cfg, None, force, "starting the LLM"),
+            _ => {}
+        }
+    }
     for name in expand(cfg, target, "llm") {
         let svc = cfg.svc(&name);
         if name == "firecrawl" {
@@ -389,25 +426,6 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launc
             let mut verb = "start";
             if name == "comfy" && svc.has_unit() {
                 let was = comfy::current(svc.unit_arg());
-                // a ComfyUI running a test's launch while another session holds the GPU lock is that test's render
-                if !force
-                    && was.is_some()
-                    && was.as_ref() != launch
-                    && system::unit_active(svc) == Some(true)
-                    && let Some(lock) = &cfg.gpu_lock
-                    && job::lock_held(lock)
-                    && !job::held_by_caller(lock)
-                {
-                    die(
-                        &format!(
-                            "comfy runs a test's launch ({}) and another session holds the GPU lock {}: restarting \
-                             it would kill that test's work. Wait for the lock, or pass --force",
-                            was.map(|l| l.describe()).unwrap_or_default(),
-                            lock.display()
-                        ),
-                        1,
-                    );
-                }
                 if comfy::apply(cfg, svc.unit_arg(), launch)
                     && matches!(
                         text::strip(
@@ -538,6 +556,12 @@ fn cmd_down(cfg: &Config, target: Option<&str>, force: bool) {
 
 fn cmd_restart(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launch>) {
     let t = Some(target.filter(|t| !t.is_empty()).unwrap_or("llm"));
+    if expand(cfg, t, "llm").iter().any(|n| n == "comfy") {
+        guard_test_comfy(cfg, launch, force, "restarting it");
+    }
+    if expand(cfg, t, "llm").iter().any(|n| n == "llm") {
+        guard_test_comfy(cfg, None, force, "starting the LLM");
+    }
     cmd_down(cfg, t, force);
     system::sleep(1.0);
     cmd_up(cfg, t, force, launch);
@@ -1774,10 +1798,11 @@ pub fn main(cfg: &Config, argv: &[String]) -> i32 {
     let mut argv = argv.to_vec();
     let mut profile: Option<String> = None;
     let mut extra: Vec<String> = Vec::new();
-    if matches!(
-        argv.first().map(String::as_str),
-        Some("up" | "start" | "restart")
-    ) {
+    let command_word = argv
+        .iter()
+        .find(|a| !matches!(a.as_str(), "--json" | "-f" | "--follow" | "--force"))
+        .cloned();
+    if matches!(command_word.as_deref(), Some("up" | "start" | "restart")) {
         if let Some(p) = argv.iter().position(|a| a == "--") {
             extra = argv.split_off(p + 1);
             argv.pop();

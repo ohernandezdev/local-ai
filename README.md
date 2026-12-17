@@ -130,7 +130,8 @@ local-ai restore before.json
 
 **`run --gpu`** makes the command a GPU job. It waits for the `[gpu] lock` file (the `flock` the tests already
 use; a script that holds it itself is recognised, and a job whose own script takes it makes local-ai let go instead
-of deadlocking), stops the LLM and ComfyUI services, then
+of deadlocking, with a warning: an outside script queued on the same lock may then start, so a job should not take
+the lock it runs under), stops the LLM and ComfyUI services, then
 runs the memory guard, so a ComfyUI holding 23 GB no longer makes it refuse. Its scope has `Conflicts=` on both
 units: `up llm` or `up comfy` stops it (before their memory guard runs), as they stop each other, and `down`
 (gpu/all) stops it too. A llama-server
@@ -161,7 +162,8 @@ unit. `status` lists the unit as managed with `launch` (profile, args, cap); the
 watches the unit (a desktop bar) work as before. A different launch restarts a running ComfyUI; the same one does
 nothing. `up comfy` without flags, `down comfy` and a reboot return to the default command, except that `up comfy`
 refuses (exit 1, `--force` overrides) to restart a ComfyUI running a test's launch while another session holds the
-GPU lock: that is the test's render. `--port` and
+GPU lock: that is the test's render. `restart comfy` and `up llm` refuse the same way, before stopping anything;
+`down` always stops. `--port` and
 `--listen` are refused: local-ai waits on the configured port. Use absolute paths: the unit does not run in your
 directory, and an argument that is a relative path there (`raw`, `./out`) is refused. A node pack or weights kept in the test's folder go in an `extra_model_paths.yaml`
 (`custom_nodes:` and model folders), so nothing is cloned or linked into the ComfyUI install.

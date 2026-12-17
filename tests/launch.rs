@@ -1483,8 +1483,27 @@ fn seventh_review_cases() {
     };
     std::thread::sleep(Duration::from_millis(500));
     let r = w.cli(&["up", "comfy"]);
+    // restart and starting the LLM would end it too; nothing is stopped before the refusal
+    let restart = w.cli(&[
+        "restart",
+        "comfy",
+        "--profile",
+        "lowram",
+        "--",
+        "--cache-ram",
+        "2",
+    ]);
+    let llm = w.cli(&["up", "llm"]);
     unsafe { libc::killpg(holder.id() as i32, libc::SIGKILL) };
     let _ = holder.wait();
+    assert_eq!(restart.code, 1, "{}", restart.all());
+    assert_eq!(llm.code, 1, "{}", llm.all());
+    assert!(
+        llm.stderr.contains("starting the LLM would kill"),
+        "{}",
+        llm.stderr
+    );
+    assert!(!active(LLM));
     assert_eq!(r.code, 1, "{}", r.all());
     assert!(
         r.stderr.contains("another session holds the GPU lock"),
@@ -1513,4 +1532,28 @@ fn seventh_review_cases() {
         assert_eq!(r.code, 2, "{args:?}: {}", r.all());
         assert!(r.stderr.contains("needs a value"), "{}", r.stderr);
     }
+}
+
+#[test]
+fn flags_before_the_command_word_keep_the_launch() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let r = w.cli(&[
+        "--force",
+        "up",
+        "comfy",
+        "--profile",
+        "lowram",
+        "--",
+        "--cache-ram",
+        "7",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert_eq!(w.args_of("comfy").last().map(String::as_str), Some("7"));
+    assert_eq!(
+        w.status()["services"]["comfy"]["launch"]["profile"],
+        "lowram"
+    );
 }

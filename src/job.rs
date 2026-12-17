@@ -17,9 +17,23 @@ use std::sync::{Arc, Mutex};
 /// device and inode; on btrfs by inode alone, since /proc/locks prints the superblock's device there, which is not
 /// stat's st_dev for a subvolume.
 fn lock_entries(path: &Path) -> (bool, Vec<i64>) {
+    let (held, waiters, btrfs) = lock_scan(path);
+    // on btrfs the inode alone could be another file's: a holder must be visible too
+    if held && btrfs && lock_holders(path).is_empty() {
+        return (false, waiters);
+    }
+    (held, waiters)
+}
+
+/// The pids waiting for the lock (no holder check: cheap enough to call every 0.2 s).
+fn lock_waiters(path: &Path) -> Vec<i64> {
+    lock_scan(path).1
+}
+
+fn lock_scan(path: &Path) -> (bool, Vec<i64>, bool) {
     use std::os::unix::fs::MetadataExt;
     let Ok(m) = std::fs::metadata(path) else {
-        return (false, vec![]);
+        return (false, vec![], false);
     };
     let ino = m.ino().to_string();
     let dev = format!("{:02x}:{:02x}", libc::major(m.dev()), libc::minor(m.dev()));
@@ -49,11 +63,7 @@ fn lock_entries(path: &Path) -> (bool, Vec<i64>) {
             held = true;
         }
     }
-    // on btrfs the inode alone could be another file's: a holder must be visible too
-    if held && btrfs && lock_holders(path).is_empty() {
-        held = false;
-    }
-    (held, waiters)
+    (held, waiters, btrfs)
 }
 
 /// True when the file is flock()ed by anyone.
@@ -438,6 +448,30 @@ impl Watch {
         };
         let has_gpu = sample_gpu && system::which("nvidia-smi").is_some();
         let (s2, p2) = (stop.clone(), peaks.clone());
+        // nvidia-smi on its own thread: a slow call (up to 5 s under load) must not delay the memory checks
+        let job_pids: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(vec![]));
+        if has_gpu {
+            let (s3, p3, j3) = (stop.clone(), peaks.clone(), job_pids.clone());
+            std::thread::spawn(move || {
+                while !s3.load(Ordering::SeqCst) {
+                    if let Some(g) = system::gpu_info_quiet() {
+                        let pids = j3.lock().unwrap().clone();
+                        let mut p = p3.lock().unwrap();
+                        let card = g["vram_used_mib"].as_i64().unwrap_or(0);
+                        p.vram_card_mib = Some(p.vram_card_mib.map_or(card, |m| m.max(card)));
+                        if let Some(j) = vram_of(Some(&g), &pids) {
+                            p.vram_job_mib = Some(p.vram_job_mib.map_or(j, |m| m.max(j)));
+                        }
+                    }
+                    for _ in 0..10 {
+                        if s3.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+            });
+        }
         let handle = std::thread::spawn(move || {
             let (avail0, swap0) = meminfo();
             // started below the line already (run --force, or a low min_available_gb): that check would only kill
@@ -461,29 +495,23 @@ impl Watch {
             };
             let mut cg: Option<String> = None;
             let mut fired = false;
-            let mut tick = 0u64;
             while !s2.load(Ordering::SeqCst) {
                 let in_scope = |c: &str| c.ends_with(&format!("/{scope}.scope"));
                 if cg.as_deref().is_none_or(|c| !in_scope(c)) {
                     cg = cg_of();
                 }
                 let (avail, swap) = meminfo();
-                let gpu = if has_gpu && tick.is_multiple_of(5) {
-                    system::gpu_info_quiet()
-                } else {
-                    None
-                };
-                tick += 1;
                 // the job's own processes, once systemd-run has moved into the scope (before that: the caller's)
                 let pids = cg
                     .as_deref()
                     .filter(|c| in_scope(c))
                     .map(cgroup_pids)
                     .unwrap_or_default();
+                *job_pids.lock().unwrap() = pids.clone();
                 // a job script that takes the GPU lock itself (exec 9>LOCK; flock 9) would wait for us forever
                 if let Some(lp) = &lock_path
                     && l2.lock().unwrap().is_some()
-                    && lock_entries(lp).1.iter().any(|w| pids.contains(w))
+                    && lock_waiters(lp).iter().any(|w| pids.contains(w))
                 {
                     l2.lock().unwrap().take();
                     eprintln!(
@@ -495,13 +523,6 @@ impl Watch {
                     let mut p = p2.lock().unwrap();
                     p.mem_available_min = Some(p.mem_available_min.map_or(avail, |m| m.min(avail)));
                     p.swap_growth_max = p.swap_growth_max.max(swap - swap0);
-                    if let Some(g) = &gpu {
-                        let card = g["vram_used_mib"].as_i64().unwrap_or(0);
-                        p.vram_card_mib = Some(p.vram_card_mib.map_or(card, |m| m.max(card)));
-                        if let Some(j) = vram_of(Some(g), &pids) {
-                            p.vram_job_mib = Some(p.vram_job_mib.map_or(j, |m| m.max(j)));
-                        }
-                    }
                     if let Some(c) = cg.as_deref().filter(|c| in_scope(c)) {
                         let base = format!("/sys/fs/cgroup{c}");
                         let now = read_i64(&format!("{base}/memory.peak"))
