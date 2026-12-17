@@ -350,6 +350,9 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launc
                 if system::unit_active(osvc) == Some(true) {
                     crate::say!("{o}: stopping (shares the GPU with {name})");
                 }
+                if o == "comfy" && osvc.has_unit() {
+                    comfy::apply(cfg, osvc.unit_arg(), None); // a test's launch does not outlive the stop
+                }
                 let st = system::stray(cfg, osvc);
                 match &st {
                     Some(s) if may_stop(s, force) => {
@@ -770,7 +773,7 @@ fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
             None
         };
         if let Some(l) = &launch
-            && let Err(err) = comfy::check_args(&l.args)
+            && let Err(err) = l.check()
         {
             die(&format!("restore: {file}: services.comfy.launch: {err}"), 2);
         }
@@ -1269,6 +1272,9 @@ fn free_gpu_for_job(cfg: &Config, job: &str, force: bool) {
         if system::unit_active(svc) == Some(true) {
             eprintln!("local-ai: {o}: stopping (the GPU goes to {job})");
             run(&["systemctl", "--user", "stop", svc.unit_arg()], None);
+        }
+        if o == "comfy" {
+            comfy::apply(cfg, svc.unit_arg(), None); // a test's launch does not outlive the stop
         }
     }
 }

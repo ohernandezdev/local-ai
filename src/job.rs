@@ -147,7 +147,16 @@ fn held_by_caller(path: &Path) -> bool {
                 && let Ok(n) = fd.file_name().to_string_lossy().parse::<i32>()
             {
                 inherited = true;
+                // On a description that already holds the lock, flock() is a no-op and /proc/locks keeps the old
+                // locker pid. If it names us afterwards, the holder let go in between and the probe took the lock
+                // for the caller's descriptor: give it back.
+                let before = lock_entries(path).0;
                 if unsafe { libc::flock(n, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    let me = Some(system::getpid() as i64);
+                    if lock_entries(path).0 == me && before != me {
+                        unsafe { libc::flock(n, libc::LOCK_UN) };
+                        return false;
+                    }
                     return true;
                 }
             }
@@ -211,10 +220,23 @@ pub fn acquire_gpu_lock(cfg: &Config) -> Option<std::fs::File> {
         }
     );
     let t0 = system::monotonic();
-    while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            crate::die("flock on the GPU lock failed", 1);
+    loop {
+        while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                crate::die("flock on the GPU lock failed", 1);
+            }
         }
+        // A GPU job still running here let go of the lock because its own script takes it: it is that script's
+        // turn, not ours. Give the lock back and queue again.
+        let running: Vec<String> = crate::memory::run_scope_units()
+            .into_iter()
+            .filter(|u| text::truthy(&scope_extra(cfg, u, None)["gpu"]))
+            .collect();
+        if running.is_empty() {
+            break;
+        }
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        system::sleep(2.0);
     }
     eprintln!(
         "local-ai: got the GPU lock after {}",
@@ -256,6 +278,9 @@ pub fn valid_name(name: &str) -> bool {
 
 fn cgroup_pids(cg: &str) -> Vec<i64> {
     let mut out = Vec::new();
+    if cg.is_empty() || cg == "/" {
+        return out; // a scope that just ended: never the whole tree
+    }
     let root = PathBuf::from(format!("/sys/fs/cgroup{cg}"));
     let mut stack = vec![root];
     while let Some(d) = stack.pop() {
@@ -385,7 +410,8 @@ impl Watch {
             let mut fired = false;
             let mut tick = 0u64;
             while !s2.load(Ordering::SeqCst) {
-                if cg.as_deref().is_none_or(|c| !c.contains(&scope)) {
+                let in_scope = |c: &str| c.ends_with(&format!("/{scope}.scope"));
+                if cg.as_deref().is_none_or(|c| !in_scope(c)) {
                     cg = cg_of();
                 }
                 let (avail, swap) = meminfo();
@@ -398,7 +424,7 @@ impl Watch {
                 // the job's own processes, once systemd-run has moved into the scope (before that: the caller's)
                 let pids = cg
                     .as_deref()
-                    .filter(|c| c.contains(&scope))
+                    .filter(|c| in_scope(c))
                     .map(cgroup_pids)
                     .unwrap_or_default();
                 // a job script that takes the GPU lock itself (exec 9>LOCK; flock 9) would wait for us forever
@@ -423,7 +449,7 @@ impl Watch {
                             p.vram_job_mib = Some(p.vram_job_mib.map_or(j, |m| m.max(j)));
                         }
                     }
-                    if let Some(c) = cg.as_deref().filter(|c| c.contains(&scope)) {
+                    if let Some(c) = cg.as_deref().filter(|c| in_scope(c)) {
                         let base = format!("/sys/fs/cgroup{c}");
                         let now = read_i64(&format!("{base}/memory.peak"))
                             .or_else(|| read_i64(&format!("{base}/memory.current")));
@@ -550,6 +576,12 @@ mod tests {
             "local-ai: sr.py ended (exit 0) after 1m23s · peak VRAM 13754 MiB on the card, this job 12100 MiB · \
              peak RAM 25.0 GiB · lowest MemAvailable 30.0 GiB · swap +0.0 GiB"
         );
+    }
+
+    #[test]
+    fn an_empty_control_group_is_no_processes() {
+        assert!(cgroup_pids("").is_empty());
+        assert!(cgroup_pids("/").is_empty());
     }
 
     #[test]

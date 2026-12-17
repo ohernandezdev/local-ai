@@ -398,7 +398,7 @@ fn a_gpu_job_frees_the_gpu_shows_in_status_and_up_stops_it() {
     }
     let w = world();
     let config = w.config("");
-    assert_eq!(w.cli(&["up", "comfy"]).code, 0);
+    assert_eq!(w.cli(&["up", "comfy", "--profile", "lowram"]).code, 0);
     let marker = w.tmp.join("job-ran");
     let script = format!("touch {}; sleep 60", marker.display());
     let job = spawn_cli(
@@ -407,6 +407,10 @@ fn a_gpu_job_frees_the_gpu_shows_in_status_and_up_stops_it() {
     );
     wait_for("the job", || marker.exists());
     assert!(!active(COMFY), "comfy kept running next to a GPU job");
+    assert!(
+        !dropin().exists(),
+        "the test's ComfyUI launch outlived the stop"
+    );
     let s = w.status();
     let runs = s["memory"]["runs"].as_array().unwrap();
     let r = runs
@@ -640,6 +644,75 @@ fn review_cases_of_the_gpu_lock() {
         &env,
     );
     assert!(r.stdout.contains("free-after"), "{}", r.all());
+}
+
+#[test]
+fn a_nested_run_and_a_queued_job_wait_for_a_job_that_takes_the_lock_itself() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = w.config("");
+    let lock = w.tmp.join("gpu.lock");
+    let b = bin();
+    let env = [("LOCAL_AI_CONFIG", config.to_str().unwrap())];
+    // inside an outer run whose name starts with the inner one: the inner job is still seen in its own scope
+    let r = sh(
+        &format!(
+            "timeout 40 {b} run --name t-sr-batch -- {b} run --gpu --name t-sr -- sh -c 'exec 9>{l}; flock 9; echo got-it'",
+            b = b.display(),
+            l = lock.display()
+        ),
+        &env,
+    );
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(r.stdout.contains("got-it"), "{}", r.all());
+    // job A's script takes the lock itself; job B, queued meanwhile, must not start until A has ended
+    let a_locked = w.tmp.join("a-locked");
+    let b_ran = w.tmp.join("b-ran");
+    let job_a = spawn_cli(
+        &config,
+        &[
+            "run",
+            "--gpu",
+            "--name",
+            "t-a",
+            "--",
+            "sh",
+            "-c",
+            &format!(
+                "sleep 2; exec 9>{l}; flock 9; touch {m}; sleep 4",
+                l = lock.display(),
+                m = a_locked.display()
+            ),
+        ],
+    );
+    wait_for("job A's hold", || {
+        json(&w.cli(&["status", "--json"]).stdout)["gpu_lock"]["holders"][0]["pid"] == job_a.id()
+    });
+    let job_b = spawn_cli(
+        &config,
+        &[
+            "run",
+            "--gpu",
+            "--name",
+            "t-b",
+            "--",
+            "touch",
+            b_ran.to_str().unwrap(),
+        ],
+    );
+    wait_for("job A's script to take the lock", || a_locked.exists());
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        !b_ran.exists(),
+        "job B started while job A was still running"
+    );
+    let out_a = finish(job_a);
+    assert_eq!(out_a.code, 0, "{}", out_a.stderr);
+    let out_b = finish(job_b);
+    assert_eq!(out_b.code, 0, "{}", out_b.stderr);
+    assert!(b_ran.exists());
 }
 
 #[test]

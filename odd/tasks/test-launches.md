@@ -34,15 +34,21 @@ Out of scope: the quickshell bar (Omar's config, reads unit states only); comfy 
 
 ## Tasks
 
-- [ ] 1 comfy launch drop-in + profiles + status
-- [ ] 2-3 run --gpu/--name/--stats/watchdog/caps
-- [ ] 4 lock
-- [ ] 5 restore
-- [ ] tests (cli, memguard-style real systemd), snapshots unchanged
-- [ ] docs: README, config.example.toml, help.txt, skills/local-ai, installed skill
-- [ ] live e2e under the GPU lock (real ComfyUI with a profile, status --json, restore)
-- [ ] PR, review, merge, deploy to ~/src/local-ai + install.sh
+- [x] 1 comfy launch drop-in + profiles + status
+- [x] 2-3 run --gpu/--name/--stats/watchdog/caps
+- [x] 4 lock (status names the holder, not the waiters; a job script that takes the lock itself is let go)
+- [x] 5 restore
+- [x] tests: tests/launch.rs (14, real systemd, test-only units), snapshots changed only in help/usage
+- [x] docs: README, config.example.toml, help.txt, skills/local-ai
+- [x] review: two /code-review high rounds on PR #12, every finding fixed with a test
+- [ ] live e2e under the GPU lock (real ComfyUI with a profile, status --json, run --gpu probe, restore)
+- [ ] merge, deploy to ~/src/local-ai + install.sh, installed skill, Omar's config ([gpu] lock, lowram profile)
 
 ## Evidence
 
+- `cargo test --release`: unit 28, cli 21, launch 14, memguard 17, snapshots 206: all pass; clippy -D warnings, fmt clean.
+- install.sh rendered into a temp dir gives units identical to the installed ones (no unit change on deploy).
+
 ## Next step
+
+Live e2e when /tmp/chroma-gpu.lock is free (Valdelena and DWD r2 renders hold it on 2026-12-17), then merge + deploy.

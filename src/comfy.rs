@@ -149,6 +149,24 @@ pub fn resolve(cfg: &Config, profile: Option<&str>, extra: &[String]) -> Option<
     Some(l)
 }
 
+impl Launch {
+    /// The checks a launch read back from a file (`restore`) needs before it reaches the drop-in.
+    pub fn check(&self) -> Result<(), String> {
+        check_args(&self.args)?;
+        for (k, v) in [
+            ("memory_max", &self.memory_max),
+            ("memory_swap_max", &self.memory_swap_max),
+        ] {
+            if let Some(v) = v
+                && (v.contains('\n') || size_bytes(v).is_err())
+            {
+                return Err(format!("{k} = {} is not a systemd size", text::quoted(v)));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Arguments a launch may not carry: a newline (it would end the ExecStart= line), or `--port` / `--listen`
 /// (also abbreviated: ComfyUI's argparse takes unambiguous prefixes such as `--por`), which would move ComfyUI off
 /// the port local-ai waits on.
@@ -311,6 +329,23 @@ mod tests {
             memory_swap_max: None,
         };
         assert_eq!(l.describe(), "args: --input-directory '/w/in put'");
+    }
+
+    #[test]
+    fn a_restored_launch_needs_real_sizes() {
+        let mut l = Launch {
+            profile: None,
+            args: vec![],
+            memory_max: Some("48G".into()),
+            memory_swap_max: None,
+        };
+        assert!(l.check().is_ok());
+        l.memory_max = Some("48G\nExecStartPre=/bin/true".into());
+        assert!(l.check().is_err());
+        l.memory_max = Some("48 G".into());
+        assert!(l.check().is_ok() == size_bytes("48 G").is_ok());
+        l.memory_swap_max = Some("lots".into());
+        assert!(l.check().is_err());
     }
 
     #[test]
