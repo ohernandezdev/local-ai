@@ -123,6 +123,7 @@ the cgroup of whatever terminal started it set the RAM limit (an Orca terminal's
 ```
 local-ai status --json > before.json
 local-ai run --gpu --name sr --stats sr.json -- .venv/bin/python sr.py --input a.png
+local-ai run --comfy --profile lowram --name h3-demo -- python h3_generate.py ...   # a render through ComfyUI
 local-ai up comfy --profile lowram -- --input-directory /work/in --output-directory /work/out \
   --extra-model-paths-config /work/extra_model_paths.yaml
 local-ai restore before.json
@@ -149,8 +150,21 @@ the service ports it shares the GPU with, so another setup (a test config with i
 Without a `[gpu] lock` (or when the caller holds it), GPU jobs still queue on an internal lock of this setup
 (`$XDG_RUNTIME_DIR/local-ai-gpu-<llm port>-<comfy port>.lock`), so two never run at once. The memory guard runs before
 any service is stopped, counting the services about to stop as gone, so a refusal stops nothing. Inside a GPU job, `up llm|comfy` is
-refused: it would stop the job itself. A ComfyUI test uses `up comfy --profile`
+refused: it would stop the job itself. A ComfyUI test uses `up comfy --profile` or `run --comfy`
 instead of `run --gpu`.
+
+**`run --comfy`** is a GPU job whose engine is the ComfyUI service, for a render script that is only a client of
+ComfyUI (an H3 render, a test's workflow): `run --gpu` would stop the ComfyUI it talks to. It waits for the lock like
+`--gpu`, stops only the LLM, starts ComfyUI with `--profile NAME` (the same launch does not restart it; without
+`--profile` it keeps the launch ComfyUI runs with only when the caller holds the `[gpu] lock`, i.e. set it itself
+under that lock, else the default command: a launch left by an earlier job is not this one's), then runs the command.
+The memory guard counts a ComfyUI it keeps as in use, and a program that is not ComfyUI on ComfyUI's port makes it
+refuse before the LLM is stopped. Its scope
+conflicts with the LLM unit only. `status` lists it with `"comfy": true`, ComfyUI's pids in `comfy_pids` and
+ComfyUI's VRAM in `vram_mib`; the peaks count ComfyUI's VRAM and RAM; the watchdog stops ComfyUI too, since the
+memory is ComfyUI's, and ComfyUI (and its launch) is gone before the lock is released. ComfyUI stays up after the job with its launch (its cache serves the next render); `up llm`,
+`restore` or `down` take the GPU back. A test that also needs its own ComfyUI dirs holds the lock across both steps:
+`flock LOCK bash -c 'local-ai up comfy --profile lowram -- --input-directory ... && local-ai run --comfy --name t -- python render.py'`.
 
 **A GPU job has a watchdog** (a plain `run` gets it with `--watchdog`; a server left running for hours does not
 want one that reacts to the whole system). It stops the command (SIGTERM, then SIGKILL after 10 s) when

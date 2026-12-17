@@ -35,11 +35,22 @@ so the user sees it in `local-ai status` and `local-ai down` gives the GPU back.
 local-ai status --json > before.json        # 1. the state to restore
 # 2a. a Python/venv script or server on the GPU:
 local-ai run --gpu --name kandinsky --stats logs/sr.json -- .venv/bin/python sr.py ...
-# 2b. ComfyUI with the test's flags, dirs and extra models (absolute paths):
-local-ai up comfy --profile lowram -- --input-directory "$PWD/input" --output-directory "$PWD/raw" \
-  --extra-model-paths-config "$PWD/extra_model_paths.yaml"
+# 2b. a render through ComfyUI (the script is a ComfyUI client: H3, Ming, Z-Image, a test's workflow):
+local-ai run --comfy --profile lowram --name h3-demo --stats logs/h3.json -- python render.py ...
+# 2c. ComfyUI with the test's own dirs and extra models (absolute paths), then renders: hold the lock across both
+flock /tmp/chroma-gpu.lock bash -c 'local-ai up comfy --profile lowram -- --input-directory "$PWD/input" \
+    --output-directory "$PWD/raw" --extra-model-paths-config "$PWD/extra_model_paths.yaml" &&
+  local-ai run --comfy --name dwd-t2v --stats logs/t2v.json -- python render.py ...'
 local-ai restore before.json                # 3. back to what you found
 ```
+
+- Never start ComfyUI by hand (`~/tools/bin/comfyui`, `main.py`) and never render against a bare `up comfy` from a
+  loose shell: a render that is not a `run --comfy` job is invisible in `status` and in Omar's bar.
+- `run --comfy` is a GPU job whose engine is the ComfyUI service: it waits for the GPU lock, stops the LLM, starts
+  ComfyUI with `--profile` (same launch: no restart; without `--profile` it keeps the launch ComfyUI runs with only
+  when your shell holds the GPU lock, as in 2c, else it starts the default), then runs the client. `status --json` shows it in `memory.runs` with `"comfy": true` and
+  ComfyUI's VRAM; the watchdog stops ComfyUI too. ComfyUI stays up after the job (cached weights for the next
+  render); `local-ai restore before.json` takes the GPU back. Inside it, never `up comfy` (refused).
 
 - `run --gpu` waits for the GPU lock (`[gpu] lock`; a script that already holds it with `exec 9>LOCK; flock 9` is
   recognised, and a job script that takes it itself makes local-ai let go), stops the LLM and ComfyUI services first, then checks RAM. Its scope conflicts with both services:
@@ -56,8 +67,8 @@ local-ai restore before.json                # 3. back to what you found
   `--port` and `--listen` can't change.
 - A custom node pack or weights stored in the test's folder: list them in an `extra_model_paths.yaml`
   (`custom_nodes:` and model folders work there) instead of cloning or linking into the ComfyUI install.
-- `status --json` shows each GPU job in `memory.runs` (name, gpu, pids, vram_mib, elapsed_s) and the lock holder
-  in `gpu_lock` (holders, waiting).
+- `status --json` shows each GPU job in `memory.runs` (name, gpu, comfy, pids, vram_mib, elapsed_s) and the lock
+  holder in `gpu_lock` (holders, waiting).
 - The GPU lock holder owns the GPU: while another session holds `/tmp/chroma-gpu.lock` (`status` shows who),
   `up`, `restart`, `restore` and a `load` that must start the LLM refuse (exit 1). Wait; never `--force` your way
   over another test, and do not run `local-ai down` then (it always stops: it is Omar's way back). A test script

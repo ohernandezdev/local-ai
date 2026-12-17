@@ -28,13 +28,19 @@ COMMANDS
   unload [model]    unload the loaded LLM model (frees VRAM, router stays up)
   test [svc]        end-to-end check: LLM answer + tok/s, ComfyUI stats    (--json; default: running ones)
   gpu               GPU usage: VRAM, temperature, power, processes          (--json)
-  run [--gpu] [--name NAME] [--watchdog] [--stats FILE] [--memory-max SIZE] [--force] [--] <cmd...>
+  run [--gpu | --comfy [--profile NAME]] [--name NAME] [--watchdog] [--stats FILE] [--memory-max SIZE] [--force]
+      [--] <cmd...>
                     run a model by hand (a bench, strata, llama-server, a test's venv script) inside its own systemd
                     scope with the same RAM cap as the service: past memory_max only that command is killed, never
                     the desktop. It ends with a line of peaks: VRAM (card and job), RAM, lowest MemAvailable, swap.
       --gpu         the job owns the GPU: waits for the [gpu] lock (or a running GPU job), stops llm/comfy first
                     (then checks RAM), has the watchdog; `down` stops it, and so does `up llm|comfy` unless its
                     session holds the [gpu] lock; status shows its VRAM
+      --comfy       a GPU job that renders through ComfyUI (its command is a client: H3, a test's workflow): as
+                    --gpu, but it stops only the LLM and starts ComfyUI (with --profile NAME; without it, the launch
+                    set under the [gpu] lock you hold, else the default). Status shows it with ComfyUI's VRAM; the
+                    watchdog stops ComfyUI too;
+                    ComfyUI stays up after the job (`local-ai up` / `restore` take the GPU back)
       --watchdog    stop the command when MemAvailable or swap growth cross the [run] limits (on with --gpu)
       --name NAME   scope local-ai-run-NAME.scope, shown by name in status
       --memory-max SIZE / --memory-swap-max SIZE   this run's cap instead of [llm] memory_max

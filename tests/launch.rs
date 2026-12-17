@@ -1596,3 +1596,441 @@ fn a_profile_expands_the_home_in_flag_equals_values() {
         ]
     );
 }
+
+// ---- run --comfy ----
+
+#[test]
+fn a_comfy_job_starts_comfyui_with_its_profile_and_shows_in_status() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = w.config("");
+    assert_eq!(w.cli(&["up", "llm"]).code, 0);
+    let marker = w.tmp.join("render-ran");
+    let script = format!("touch {}; sleep 60", marker.display());
+    let job = spawn_cli(
+        &config,
+        &[
+            "run",
+            "--comfy",
+            "--profile",
+            "lowram",
+            "--name",
+            "t-render",
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ],
+    );
+    wait_for("the render", || marker.exists());
+    assert!(active(COMFY), "the job's ComfyUI is not running");
+    assert!(!active(LLM), "the LLM kept running next to a ComfyUI job");
+    let args = w.args_of("comfy");
+    assert!(
+        args.windows(3).any(|a| a == ["--cache-ram", "18", "24"]),
+        "{args:?}"
+    );
+    let s = w.status();
+    assert_eq!(s["services"]["comfy"]["launch"]["profile"], "lowram");
+    let runs = s["memory"]["runs"].as_array().unwrap();
+    let r = runs
+        .iter()
+        .find(|r| r["unit"] == "local-ai-run-t-render.scope")
+        .unwrap_or_else(|| panic!("{runs:?}"));
+    assert_eq!(r["name"], "t-render");
+    assert_eq!(r["gpu"], true);
+    assert_eq!(r["comfy"], true);
+    let main_pid: i64 = systemctl(&["show", COMFY, "-p", "MainPID", "--value"])
+        .parse()
+        .unwrap();
+    assert!(
+        r["comfy_pids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p.as_i64() == Some(main_pid)),
+        "{r}"
+    );
+    assert_eq!(s["gpu_lock"]["holders"][0]["pid"], job.id());
+    let text = w.cli(&["status"]).stdout;
+    assert!(
+        text.contains("local-ai-run-t-render.scope [GPU via ComfyUI,"),
+        "{text}"
+    );
+    // another session: `up llm` would take the GPU from the job, refused while it holds the lock
+    let up = w.cli(&["up", "llm"]);
+    assert_eq!(up.code, 1, "{}", up.all());
+    // `down` stops the job and its ComfyUI
+    let down = w.cli(&["down"]);
+    assert_eq!(down.code, 0, "{}", down.all());
+    assert!(
+        down.stdout
+            .contains("t-render: stopped GPU job local-ai-run-t-render.scope"),
+        "{}",
+        down.stdout
+    );
+    let out = finish(job);
+    assert_eq!(out.code, 143, "{}", out.stderr);
+    assert!(
+        out.stderr
+            .contains("local-ai: llm: stopping (the GPU goes to t-render)"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr
+            .contains("local-ai: comfy: launch profile lowram"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("owns the GPU through ComfyUI"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "local-ai wrote to the job's stdout: {}",
+        out.stdout
+    );
+    assert!(!active(COMFY));
+}
+
+#[test]
+fn a_comfy_job_leaves_comfyui_up_and_its_stdout_is_the_commands() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = w.config("");
+    let stats = w.tmp.join("stats.json");
+    // ComfyUI down: the job starts it with the default command
+    let r = cli(
+        &config,
+        &[
+            "run",
+            "--comfy",
+            "--name",
+            "t-client",
+            "--stats",
+            stats.to_str().unwrap(),
+            "--",
+            "echo",
+            "rendered",
+        ],
+        &[],
+    );
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert_eq!(r.stdout, "rendered\n", "{}", r.all());
+    assert!(r.stderr.contains("local-ai: comfy: up at"), "{}", r.stderr);
+    assert!(active(COMFY), "ComfyUI should stay up after the job");
+    assert!(!dropin().exists(), "no profile: the default command");
+    let s = json(&std::fs::read_to_string(&stats).unwrap());
+    assert_eq!(s["comfy"], true);
+    assert_eq!(s["gpu"], true);
+    assert_eq!(s["exit_code"], 0);
+    assert_eq!(w.status()["gpu_lock"]["held"], false);
+    // a launch the caller set under the [gpu] lock it holds is kept by a job without --profile
+    let lock = w.tmp.join("gpu.lock");
+    let both = format!(
+        "{b} up comfy --profile lowram -- --disable-auto-launch && pid0=$(systemctl --user show {COMFY} -p MainPID \
+         --value) && {b} run --comfy -- true && test \"$pid0\" = \"$(systemctl --user show {COMFY} -p MainPID --value)\"",
+        b = bin().display()
+    );
+    let o = Command::new("flock")
+        .args([lock.to_str().unwrap(), "sh", "-c", &both])
+        .env("LOCAL_AI_CONFIG", &config)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        w.args_of("comfy")
+            .contains(&"--disable-auto-launch".to_string())
+    );
+    // without the lock in hand, that launch is not this job's: back to the default command
+    let r = cli(&config, &["run", "--comfy", "--", "true"], &[]);
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(!dropin().exists(), "{}", r.stderr);
+    // same profile again: no restart either
+    let r = cli(
+        &config,
+        &["run", "--comfy", "--profile", "lowram", "--", "true"],
+        &[],
+    );
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert_ne!(systemctl(&["show", COMFY, "-p", "MainPID", "--value"]), "0");
+    // usage
+    let bad = cli(&config, &["run", "--profile", "lowram", "--", "true"], &[]);
+    assert_eq!(bad.code, 2, "{}", bad.all());
+    assert!(
+        bad.stderr.contains("--profile goes with --comfy"),
+        "{}",
+        bad.stderr
+    );
+    let bad = cli(
+        &config,
+        &["run", "--comfy", "--profile", "nope", "--", "true"],
+        &[],
+    );
+    assert_eq!(bad.code, 2, "{}", bad.all());
+    assert!(
+        bad.stderr.contains("unknown ComfyUI profile 'nope'"),
+        "{}",
+        bad.stderr
+    );
+}
+
+#[test]
+fn the_watchdog_of_a_comfy_job_stops_comfyui_too() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let line = mem_available_gib() - 1.5;
+    let config = w.config(&format!("[run]\nwatchdog_min_available_gb = {line:.2}\n"));
+    let r = cli(
+        &config,
+        &[
+            "run",
+            "--comfy",
+            "--memory-max",
+            "8G",
+            "--",
+            "env",
+            "LOCAL_AI_TEST_HELPER=hog:4:60",
+            test_exe().to_str().unwrap(),
+            "helper_entry",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+            "-q",
+        ],
+        &[],
+    );
+    assert_eq!(r.code, 143, "{}", r.stderr);
+    assert!(r.stderr.contains("watchdog: MemAvailable"), "{}", r.stderr);
+    assert!(
+        r.stderr.contains(&format!("watchdog: stopping {COMFY}")),
+        "{}",
+        r.stderr
+    );
+    wait_for("ComfyUI to stop", || !active(COMFY));
+}
+
+// ---- run --comfy: red-team cases (each failed before its fix) ----
+
+fn unit_mem(unit: &str) -> i64 {
+    let cg = systemctl(&["show", unit, "-p", "ControlGroup", "--value"]);
+    std::fs::read_to_string(format!("/sys/fs/cgroup{cg}/memory.current"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn rt_hog_cmd() -> Vec<String> {
+    [
+        "env",
+        "LOCAL_AI_TEST_HELPER=hog:4:60",
+        test_exe().to_str().unwrap(),
+        "helper_entry",
+        "--exact",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+        "-q",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+#[test]
+fn rt_guard_counts_the_kept_comfyui_as_freed() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    std::fs::write(w.tmp.join("comfy"), format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > {a}\nenv LOCAL_AI_TEST_HELPER=hog:3:600 {e} {h} >/dev/null &\n\
+         exec env LOCAL_AI_TEST_HELPER=listen:{COMFY_PORT} {e} {h}\n",
+        a = w.tmp.join("comfy.args").display(), e = test_exe().display(), h = helper_args().join(" "))).unwrap();
+    let base = w.config("");
+    assert_eq!(cli(&base, &["up", "comfy"], &[]).code, 0);
+    wait_for("ComfyUI's 3 GiB", || {
+        unit_mem(COMFY) > 3 * (1 << 30) - (64 << 20)
+    });
+    let pid0 = systemctl(&["show", COMFY, "-p", "MainPID", "--value"]);
+    let line = mem_available_gib() + 1.0;
+    let cfg = w.tmp.write(
+        "guard.toml",
+        &std::fs::read_to_string(&base).unwrap().replace(
+            "min_available_gb = 0",
+            &format!("min_available_gb = {line:.2}"),
+        ),
+    );
+    assert_eq!(
+        cli(&cfg, &["run", "--", "true"], &[]).code,
+        3,
+        "control: a plain run is refused"
+    );
+    let r = cli(&cfg, &["run", "--comfy", "--", "true"], &[]);
+    assert_eq!(
+        pid0,
+        systemctl(&["show", COMFY, "-p", "MainPID", "--value"]),
+        "ComfyUI kept"
+    );
+    assert_eq!(
+        r.code,
+        3,
+        "guard counted the ComfyUI the job keeps as freed: {}",
+        r.all()
+    );
+}
+
+#[test]
+fn rt_a_job_without_profile_inherits_the_previous_jobs_launch() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = w.config("");
+    assert_eq!(
+        cli(
+            &config,
+            &["run", "--comfy", "--profile", "lowram", "--", "true"],
+            &[]
+        )
+        .code,
+        0
+    );
+    assert_eq!(w.status()["gpu_lock"]["held"], false);
+    let b = cli(&config, &["run", "--comfy", "--", "true"], &[]);
+    assert_eq!(b.code, 0, "{}", b.all());
+    let args = w.args_of("comfy");
+    assert!(
+        !args.windows(3).any(|a| a == ["--cache-ram", "18", "24"]),
+        "inherited {args:?}"
+    );
+}
+
+#[test]
+fn rt_the_watchdog_leaves_the_profile_dropin_behind() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let line = mem_available_gib() - 1.5;
+    let config = w.config(&format!("[run]\nwatchdog_min_available_gb = {line:.2}\n"));
+    let mut a: Vec<String> = [
+        "run",
+        "--comfy",
+        "--profile",
+        "lowram",
+        "--memory-max",
+        "8G",
+        "--",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    a.extend(rt_hog_cmd());
+    let r = cli(
+        &config,
+        &a.iter().map(String::as_str).collect::<Vec<_>>(),
+        &[],
+    );
+    assert_eq!(r.code, 143, "{}", r.stderr);
+    wait_for("ComfyUI to stop", || !active(COMFY));
+    assert!(!dropin().exists(), "drop-in left behind");
+}
+
+#[test]
+fn rt_the_lock_goes_before_the_watchdog_has_stopped_comfyui() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    std::fs::write(w.tmp.join("comfy"), format!(
+        "#!/bin/sh\nsh -c 'trap \"\" TERM; sleep 15; sleep 15' &\nexec env LOCAL_AI_TEST_HELPER=listen:{COMFY_PORT} {e} {h}\n",
+        e = test_exe().display(), h = helper_args().join(" "))).unwrap();
+    let unit = unit_dir().join(COMFY);
+    let u = std::fs::read_to_string(&unit)
+        .unwrap()
+        .replace("[Service]\n", "[Service]\nTimeoutStopSec=15\n");
+    std::fs::write(&unit, u).unwrap();
+    systemctl(&["daemon-reload"]);
+    let line = mem_available_gib() - 1.5;
+    let config = w.config(&format!("[run]\nwatchdog_min_available_gb = {line:.2}\n"));
+    let mut a: Vec<String> = ["run", "--comfy", "--memory-max", "8G", "--"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    a.extend(rt_hog_cmd());
+    let r = cli(
+        &config,
+        &a.iter().map(String::as_str).collect::<Vec<_>>(),
+        &[],
+    );
+    assert_eq!(r.code, 143, "{}", r.stderr);
+    let state = systemctl(&["is-active", COMFY]);
+    let held = w.status()["gpu_lock"]["held"].clone();
+    let next = cli(&config, &["run", "--gpu", "--", "true"], &[]);
+    eprintln!(
+        "comfy {state}, lock held {held}; next run --gpu exit {}, comfy then {}",
+        next.code,
+        systemctl(&["is-active", COMFY])
+    );
+    assert!(
+        !(state == "deactivating" && held == false),
+        "lock released while ComfyUI {state}"
+    );
+}
+
+#[test]
+fn rt_a_refused_comfy_job_has_stopped_the_llm() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = w.config("");
+    assert_eq!(cli(&config, &["up", "llm"], &[]).code, 0);
+    let mut other = spawn_helper(
+        &format!("listen:{COMFY_PORT}"),
+        w.tmp.path(),
+        Some("node"),
+        false,
+    );
+    wait_port(COMFY_PORT);
+    let r = cli(&config, &["run", "--comfy", "--", "true"], &[]);
+    let llm_up = active(LLM);
+    kill(&mut other);
+    assert_eq!(r.code, 1, "{}", r.all());
+    assert!(llm_up, "the refusal stopped the LLM first");
+}
+
+#[test]
+fn rt_up_comfy_inside_a_comfy_job() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = w.config("");
+    let r = cli(
+        &config,
+        &[
+            "run",
+            "--comfy",
+            "--",
+            bin().to_str().unwrap(),
+            "up",
+            "comfy",
+            "--profile",
+            "lowram",
+        ],
+        &[],
+    );
+    assert_eq!(r.code, 0, "refused with a wrong reason: {}", r.all());
+}
