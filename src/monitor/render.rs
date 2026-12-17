@@ -181,10 +181,7 @@ pub fn frame_lines(
                         "  run scope    {}  {}: {}",
                         fmt_mem(r, 18),
                         show(&r["unit"]),
-                        text::head(
-                            &text::skip(&show(&r["description"]), "local-ai run: ".len()),
-                            60
-                        )
+                        text::head(crate::job::desc_command(&show(&r["description"])), 60)
                     ),
                     Some("warn"),
                 );

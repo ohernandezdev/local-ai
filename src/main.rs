@@ -3,8 +3,10 @@
 //! config.example.toml. https://github.com/ohernandezdev/local-ai
 
 mod cli;
+mod comfy;
 mod config;
 mod http;
+mod job;
 mod memory;
 mod monitor;
 mod out;

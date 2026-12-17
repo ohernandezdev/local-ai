@@ -189,10 +189,6 @@ pub fn tail(s: &str, n: usize) -> String {
     s.chars().skip(len.saturating_sub(n)).collect()
 }
 
-pub fn skip(s: &str, n: usize) -> String {
-    s.chars().skip(n).collect()
-}
-
 /// Left/right padding counted in code points.
 pub fn ljust(s: &str, w: usize) -> String {
     let n = s.chars().count();

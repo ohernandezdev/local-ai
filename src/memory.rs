@@ -87,8 +87,33 @@ pub fn unit_memory(unit: &str) -> Value {
            "description": get(&vals, "Description").unwrap_or_default()})
 }
 
-/// Active `local-ai run` scopes with their RAM and cap.
-pub fn run_scopes() -> Value {
+/// A unit's anonymous memory (memory.stat `anon`): what stopping it gives back beyond the page cache, which
+/// MemAvailable already counts as free.
+fn unit_anon_bytes(unit: &str) -> Option<f64> {
+    let cg = system::run_stdout(
+        &[
+            "systemctl",
+            "--user",
+            "show",
+            unit,
+            "-p",
+            "ControlGroup",
+            "--value",
+        ],
+        None,
+    )?;
+    let cg = text::strip(&cg);
+    if cg.is_empty() {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/sys/fs/cgroup{cg}/memory.stat")).ok()?;
+    stat.lines()
+        .find_map(|l| l.strip_prefix("anon "))
+        .and_then(|n| n.trim().parse().ok())
+}
+
+/// Active `local-ai run` scopes (unit names).
+pub fn run_scope_units() -> Vec<String> {
     let pattern = format!("{RUN_PREFIX}*");
     let out = system::run_stdout(
         &[
@@ -104,13 +129,16 @@ pub fn run_scopes() -> Value {
         None,
     )
     .unwrap_or_default();
-    Value::Array(
-        text::splitlines(&out)
-            .into_iter()
-            .filter(|l| !text::strip(l).is_empty())
-            .map(|l| unit_memory(text::split_ws(l)[0]))
-            .collect(),
-    )
+    text::splitlines(&out)
+        .into_iter()
+        .filter(|l| !text::strip(l).is_empty())
+        .map(|l| text::split_ws(l)[0].to_string())
+        .collect()
+}
+
+/// Active `local-ai run` scopes with their RAM and cap.
+pub fn run_scopes() -> Value {
+    Value::Array(run_scope_units().iter().map(|u| unit_memory(u)).collect())
 }
 
 pub fn system_memory() -> Obj {
@@ -356,12 +384,36 @@ fn descends_from(mut pid: i64, ancestor: i64) -> bool {
 /// service_models: also count models loaded by the service itself (for `run`, which starts a second engine).
 /// skip: a pid that the caller is about to stop; it and its children are not counted.
 pub fn guard(cfg: &Config, action: &str, force: bool, service_models: bool, skip: Option<i64>) {
+    guard_capped(
+        cfg,
+        action,
+        force,
+        service_models,
+        skip,
+        (&cfg.memory_max, &cfg.memory_swap_max),
+        &[],
+    );
+}
+
+/// `guard`, naming the cap the command will run under (`run --memory-max` changes it).
+pub fn guard_capped(
+    cfg: &Config,
+    action: &str,
+    force: bool,
+    service_models: bool,
+    skip: Option<i64>,
+    (memory_max, memory_swap_max): (&str, &str),
+    stopping: &[String],
+) {
     let mut problems = Vec::new();
     let others: Vec<Value> = llm_processes(cfg)
         .into_iter()
         .filter(|p| {
             (!text::truthy(&p["in_service"]) || (service_models && text::truthy(&p["holds_model"])))
                 && !skip.is_some_and(|s| s != 0 && descends_from(p["pid"].as_i64().unwrap_or(0), s))
+                && !stopping
+                    .iter()
+                    .any(|u| p["unit"].as_str() == Some(u.as_str()))
         })
         .collect();
     if !others.is_empty() {
@@ -393,7 +445,9 @@ pub fn guard(cfg: &Config, action: &str, force: bool, service_models: bool, skip
     }
     if cfg.min_available_gb > 0.0 {
         let mem = system_memory();
-        let avail = mem["available_bytes"].as_f64().unwrap_or(0.0);
+        // units about to be stopped (GPU jobs before `up`) give their RAM back
+        let freed: f64 = stopping.iter().filter_map(|u| unit_anon_bytes(u)).sum();
+        let avail = mem["available_bytes"].as_f64().unwrap_or(0.0) + freed;
         if avail < cfg.min_available_gb * GIB {
             let mut lines = vec![format!(
                 "only {} of RAM available (MemAvailable, of {} total), below min_available_gb = {} GiB. Top RAM users:",
@@ -421,14 +475,14 @@ pub fn guard(cfg: &Config, action: &str, force: bool, service_models: bool, skip
         eprintln!(
             "local-ai: WARNING (--force): {action} although {text}\nlocal-ai: the RAM cap still applies (memory_max = {}, \
              memory_swap_max = {})",
-            cfg.memory_max, cfg.memory_swap_max
+            memory_max, memory_swap_max
         );
         return;
     }
     crate::die(
         &format!(
             "refusing to {action}: {text}\nOverride with --force (the RAM cap memory_max = {} still applies).",
-            cfg.memory_max
+            memory_max
         ),
         GUARD_EXIT,
     );

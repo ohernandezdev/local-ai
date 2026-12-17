@@ -23,6 +23,24 @@ command = "~/ComfyUI/.venv/bin/python ~/ComfyUI/main.py --listen 127.0.0.1 --por
 models_dir = "~/ComfyUI/models"
 # dir = "~/ComfyUI"                    # where main.py lives; default: the parent of models_dir
 
+# Launch profiles for tests: `local-ai up comfy --profile NAME [-- more ComfyUI args]`. args are appended to command
+# (~ expanded); memory_max / memory_swap_max (systemd sizes) cap the unit while the profile runs (default: no cap).
+# `local-ai up comfy` without --profile, or `local-ai down comfy`, goes back to command alone.
+# [comfy.profiles.lowram]
+# args = ["--disable-pinned-memory", "--cache-ram", "18", "24"]
+# memory_max = "48G"
+
+[run]
+# Watchdog of GPU jobs (`local-ai run --gpu`, or `run --watchdog`): it stops the command (SIGTERM, SIGKILL 10 s later) when MemAvailable drops
+# below this many GiB, or when the system's swap grows by more than this many GiB after the start. 0 turns one off.
+watchdog_min_available_gb = 8
+watchdog_swap_growth_gb = 2
+
+[gpu]
+# A flock(1) file that GPU jobs serialize on: `local-ai run --gpu` waits for it and holds it while the job runs, and
+# `local-ai status` shows who holds it. "" turns it off. Scripts can share it: exec 9>FILE; flock 9; ...
+lock = ""                              # e.g. "/tmp/local-ai-gpu.lock"
+
 [firecrawl]
 enabled = false                        # true if you run self-hosted Firecrawl with Docker Compose
 port = 3002

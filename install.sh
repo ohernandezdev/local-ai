@@ -21,8 +21,10 @@ COMFY_UNIT=$(read_cfg comfy unit local-ai-comfy.service)
 LLM_COMMAND=$(read_cfg llm command "$HOME/llm/llm-server")
 COMFY_COMMAND=$(read_cfg comfy command "$HOME/ComfyUI/.venv/bin/python $HOME/ComfyUI/main.py --listen 127.0.0.1 --port 8188")
 LLM_COMMAND=${LLM_COMMAND//\~/$HOME}; COMFY_COMMAND=${COMFY_COMMAND//\~/$HOME}
-MEMORY_MAX=$(read_cfg llm memory_max 38G)
-MEMORY_SWAP_MAX=$(read_cfg llm memory_swap_max 2G)
+# systemd reads size suffixes in uppercase only: "38g" would be dropped and leave the LLM with no cap
+size() { if [[ "${1,,}" == infinity ]]; then echo infinity; else echo "${1^^}"; fi; }
+MEMORY_MAX=$(size "$(read_cfg llm memory_max 38G)")
+MEMORY_SWAP_MAX=$(size "$(read_cfg llm memory_swap_max 2G)")
 for v in "$MEMORY_MAX" "$MEMORY_SWAP_MAX"; do
   [[ "$v" =~ ^([0-9]+(\.[0-9]+)?[KMGTkmgt]?|infinity)$ ]] \
     || { echo "[llm] memory_max / memory_swap_max: '$v' is not a systemd size (38G, 512M, 0, infinity)"; exit 1; }

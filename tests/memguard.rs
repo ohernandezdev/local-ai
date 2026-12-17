@@ -459,7 +459,8 @@ fn low_memavailable_is_refused_with_numbers_and_top_three() {
         r"only ([\d.]+) GiB of RAM available \(MemAvailable, of ([\d.]+) GiB total\), below min_available_gb = 100000 GiB\. Top RAM users:\n((?:  pid .*\n){3})",
     )
     .unwrap();
-    let top_line = Regex::new(r"^  pid \d+\s+\S+\s+[\d.]+ GiB  \S+").unwrap();
+    // comm can hold spaces ("Unity Main Thre"): up to 15 characters, padded to 16
+    let top_line = Regex::new(r"^  pid \d+\s+.{1,16}?\s+[\d.]+ GiB  \S+").unwrap();
     for args in [&["run", "--", "true"][..], &["up", "llm"]] {
         let r = w.cli(args, Some(&config));
         assert_eq!(r.code, 3, "{}", r.stderr);
@@ -732,6 +733,19 @@ fn drop_in_takes_the_config_values() {
     assert!(unit.contains(&format!("ExecStart={}/bin/llm-server", d.path().display())));
     assert!(unit.contains("TimeoutStopSec=150"));
     assert!(unit.contains("LimitRTTIME=infinity"));
+}
+
+#[test]
+fn lowercase_sizes_are_written_as_systemd_reads_them() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (r, d) = install("memory_max = \"20g\"\nmemory_swap_max = \"INFINITY\"\n");
+    assert_eq!(r.code, 0, "{}", r.all());
+    let conf = std::fs::read_to_string(
+        d.join(".config/systemd/user/local-ai-llm.service.d/memory-guard.conf"),
+    )
+    .unwrap();
+    assert!(conf.contains("MemoryMax=20G\n"), "{conf}");
+    assert!(conf.contains("MemorySwapMax=infinity\n"), "{conf}");
 }
 
 #[test]

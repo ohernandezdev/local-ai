@@ -468,6 +468,39 @@ pub fn gpu_info() -> Option<Value> {
     Some(parse_gpu_info(&q, &procs))
 }
 
+/// The card's used VRAM and its processes, for sampling: None instead of exiting when nvidia-smi is missing, slow
+/// (5 s) or prints something unexpected.
+pub fn gpu_info_quiet() -> Option<Value> {
+    let t = Some(Duration::from_secs(5));
+    let used = run_stdout(
+        &[
+            "nvidia-smi",
+            "--query-gpu=memory.used",
+            "--format=csv,noheader,nounits",
+        ],
+        t,
+    )?;
+    let used = text::parse_float(text::strip(used.lines().next()?))?;
+    let apps = run_stdout(
+        &[
+            "nvidia-smi",
+            GPU_APPS_QUERY,
+            "--format=csv,noheader,nounits",
+        ],
+        t,
+    )?;
+    let procs: Vec<Value> = apps
+        .lines()
+        .filter_map(|l| {
+            let p: Vec<&str> = l.split(',').map(text::strip).collect();
+            let pid: i64 = p.first()?.parse().ok()?;
+            let mib = text::parse_float(p.get(2)?)?;
+            Some(json!({"pid": pid, "vram_mib": text::round_int(mib)}))
+        })
+        .collect();
+    Some(json!({"vram_used_mib": text::round_int(used), "processes": procs}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

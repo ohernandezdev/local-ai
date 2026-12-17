@@ -2,4 +2,4 @@ case: basic/no-gpu: local-ai run --
 exit: 2
 --- stdout
 --- stderr
-local-ai: usage: local-ai run [--force] [--] <command> [args...]
+local-ai: usage: local-ai run [--force] [--gpu] [--name NAME] [--watchdog] [--memory-max SIZE] [--memory-swap-max SIZE] [--stats FILE] [--] <command> [args...]
