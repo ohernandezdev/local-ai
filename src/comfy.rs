@@ -113,7 +113,16 @@ pub fn resolve(cfg: &Config, profile: Option<&str>, extra: &[String]) -> Option<
             Some(Value::Array(a)) if a.iter().all(Value::is_string) => {
                 l.args = a
                     .iter()
-                    .map(|v| crate::paths::expanduser(v.as_str().unwrap_or("")))
+                    .map(|v| {
+                        let v = v.as_str().unwrap_or("");
+                        // `~/x` and `--flag=~/x`
+                        match v.split_once("=~") {
+                            Some((flag, rest)) if flag.starts_with("--") => {
+                                format!("{flag}={}", crate::paths::expanduser(&format!("~{rest}")))
+                            }
+                            _ => crate::paths::expanduser(v),
+                        }
+                    })
                     .collect();
             }
             Some(_) => die(

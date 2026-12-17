@@ -1567,3 +1567,23 @@ fn flags_before_the_command_word_keep_the_launch() {
         "lowram"
     );
 }
+
+#[test]
+fn a_profile_expands_the_home_in_flag_equals_values() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = w.config("[comfy.profiles.tilde]\nargs = [\"--input-directory=~/lai-in\", \"--user-directory\", \"~/lai-user\"]\n");
+    let r = cli(&config, &["up", "comfy", "--profile", "tilde"], &[]);
+    assert_eq!(r.code, 0, "{}", r.all());
+    let home = std::env::var("HOME").unwrap();
+    assert_eq!(
+        w.args_of("comfy"),
+        [
+            format!("--input-directory={home}/lai-in"),
+            "--user-directory".to_string(),
+            format!("{home}/lai-user")
+        ]
+    );
+}

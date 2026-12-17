@@ -392,6 +392,8 @@ pub struct Peaks {
     pub mem_available_min: Option<i64>,
     pub swap_growth_max: i64,
     pub watchdog: Option<String>,
+    /// The command was seen inside its scope: this run created the scope (and may stop it).
+    pub in_scope: bool,
 }
 
 fn meminfo() -> (i64, i64) {
@@ -479,9 +481,14 @@ impl Watch {
             let min_avail = if min_avail > 0.0 && (avail0 as f64) < min_avail * GIB {
                 eprintln!(
                     "local-ai: watchdog: MemAvailable is {:.1} GiB at start, below watchdog_min_available_gb = {}; \
-                     only the swap check is on for this run",
+                     {}",
                     avail0 as f64 / GIB,
-                    text::fmt_g(min_avail)
+                    text::fmt_g(min_avail),
+                    if max_growth > 0.0 {
+                        "only the swap check is on for this run"
+                    } else {
+                        "the watchdog is off for this run"
+                    }
                 );
                 0.0
             } else {
@@ -524,6 +531,7 @@ impl Watch {
                     p.mem_available_min = Some(p.mem_available_min.map_or(avail, |m| m.min(avail)));
                     p.swap_growth_max = p.swap_growth_max.max(swap - swap0);
                     if let Some(c) = cg.as_deref().filter(|c| in_scope(c)) {
+                        p.in_scope = true;
                         let base = format!("/sys/fs/cgroup{c}");
                         let now = read_i64(&format!("{base}/memory.peak"))
                             .or_else(|| read_i64(&format!("{base}/memory.current")));
@@ -583,7 +591,8 @@ impl Watch {
         }
     }
 
-    pub fn finish(mut self) -> Peaks {
+    /// Stop sampling. The GPU lock comes back to the caller, to be dropped once the job's scope is gone.
+    pub fn finish(mut self) -> (Peaks, Option<std::fs::File>) {
         self.stop.store(true, Ordering::SeqCst);
         // a sample in flight may be waiting on nvidia-smi (up to 5 s): give it a second, not the GPU lock's time
         if let Some(h) = self.handle.take() {
@@ -595,8 +604,8 @@ impl Watch {
                 let _ = h.join();
             }
         }
-        self.lock.lock().unwrap().take(); // the job is over: release the GPU lock
-        self.peaks.lock().unwrap().clone()
+        let lock = self.lock.lock().unwrap().take();
+        (self.peaks.lock().unwrap().clone(), lock)
     }
 }
 
@@ -656,6 +665,7 @@ mod tests {
             mem_available_min: Some(30 * 1073741824),
             swap_growth_max: 0,
             watchdog: None,
+            in_scope: true,
         };
         assert_eq!(
             summary("sr.py", 0, 83.0, &p),

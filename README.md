@@ -133,7 +133,8 @@ use; a script that holds it itself is recognised, and a job whose own script tak
 of deadlocking, with a warning: an outside script queued on the same lock may then start, so a job should not take
 the lock it runs under), stops the LLM and ComfyUI services, then
 runs the memory guard, so a ComfyUI holding 23 GB no longer makes it refuse. Its scope has `Conflicts=` on both
-units: `up llm` or `up comfy` stops it (before their memory guard runs), as they stop each other, and `down`
+units: `up llm` or `up comfy` stops it (their memory guard runs first and counts the job as gone, so a refusal
+leaves it running), as they stop each other, and `down`
 (gpu/all) stops it too. While the job's session holds the `[gpu] lock`, `up`, `restart` and `load` from another
 session refuse (exit 1) to take the GPU from it, and from a ComfyUI running a test's launch; `--force` overrides and
 `down` always stops. Without a lock there are no sessions to tell apart, so nothing is refused. The scope is stopped

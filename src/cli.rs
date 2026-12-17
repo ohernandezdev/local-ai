@@ -1439,7 +1439,18 @@ fn free_gpu_for_job(cfg: &Config, job: &str, force: bool) {
             show(&s["pid"])
         );
         system::kill(pid_of(&s), 15);
-        system::sleep(3.0);
+        // until it is gone (CUDA memory goes with the process), SIGKILL after 20 s
+        let pid = pid_of(&s);
+        let t0 = system::monotonic();
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            if system::monotonic() - t0 > 20.0 {
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+            if system::monotonic() - t0 > 25.0 {
+                break;
+            }
+            system::sleep(0.2);
+        }
     }
     for o in ["llm", "comfy"] {
         let svc = cfg.svc(o);
@@ -1702,9 +1713,10 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         }
     };
     let elapsed = system::monotonic() - t0;
-    let peaks = watch.finish();
+    let (peaks, lock) = watch.finish();
     let scope = format!("{unit}.scope");
-    if gpu && peaks.watchdog.is_none() {
+    // only a scope this run created (systemd-run fails on a name taken meanwhile: that scope is someone else's)
+    if gpu && peaks.watchdog.is_none() && peaks.in_scope {
         // a GPU job ends with its command: a server it left in the background would hold the GPU with no owner
         run(&["systemctl", "--user", "stop", &scope], None);
     }
@@ -1722,6 +1734,7 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
             None,
         );
     }
+    drop(lock); // the job and what it left behind are gone: the GPU lock goes now
     let result = run(
         &[
             "systemctl",
