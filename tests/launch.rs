@@ -551,6 +551,33 @@ fn a_gpu_job_waits_for_the_lock_unless_its_caller_holds_it() {
         "{}",
         r.stderr
     );
+    // the lock file open in the caller (not locked by it) while another process holds it: still a wait
+    let mut holder = Command::new("flock")
+        .args([lock.to_str().unwrap(), "sleep", "3"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let t0 = Instant::now();
+    let r = sh(
+        &format!(
+            "exec 9>{lock}; timeout 20 {bin} run --gpu -- true",
+            lock = lock.display(),
+            bin = bin().display()
+        ),
+        &[("LOCAL_AI_CONFIG", config.to_str().unwrap())],
+    );
+    holder.wait().unwrap();
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(
+        t0.elapsed() >= Duration::from_secs(2),
+        "did not wait: {}",
+        r.stderr
+    );
+    assert!(
+        r.stderr.contains("waiting for the GPU lock"),
+        "{}",
+        r.stderr
+    );
 }
 
 #[test]

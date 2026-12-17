@@ -85,13 +85,31 @@ pub fn lock_status(path: &Path) -> Value {
            "holders": if held { lock_holders(path) } else { vec![] }})
 }
 
-/// True when this process or one of its ancestors has the lock file open: a script that ran
-/// `exec 9>LOCK; flock 9` and then calls `local-ai run --gpu` already owns the GPU.
+/// True when the caller already holds the lock: a script that ran `exec 9>LOCK; flock 9` and then calls
+/// `local-ai run --gpu`. When the descriptor was inherited, flock() on that same descriptor answers exactly (it
+/// succeeds for the description that holds the lock, and blocks for anyone else). When it was not (a Python harness
+/// with close_fds), an ancestor that has the file open while it is locked counts as the holder.
 fn held_by_caller(path: &Path) -> bool {
     let Ok(target) = std::fs::canonicalize(path) else {
         return false;
     };
-    let mut pid = system::getpid() as i64;
+    let mut inherited = false;
+    if let Ok(rd) = std::fs::read_dir("/proc/self/fd") {
+        for fd in rd.flatten() {
+            if std::fs::read_link(fd.path()).is_ok_and(|l| l == target)
+                && let Ok(n) = fd.file_name().to_string_lossy().parse::<i32>()
+            {
+                inherited = true;
+                if unsafe { libc::flock(n, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    if inherited {
+        return false; // our copy of the caller's descriptor would block: someone else holds it
+    }
+    let mut pid = ppid(system::getpid() as i64);
     for _ in 0..64 {
         if pid <= 1 {
             return false;
