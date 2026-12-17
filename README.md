@@ -159,7 +159,7 @@ unit. `status` lists the unit as managed with `launch` (profile, args, cap); the
 watches the unit (a desktop bar) work as before. A different launch restarts a running ComfyUI; the same one does
 nothing. `up comfy` without flags, `down comfy` and a reboot return to the default command. `--port` and
 `--listen` are refused: local-ai waits on the configured port. Use absolute paths: the unit does not run in your
-directory. A node pack or weights kept in the test's folder go in an `extra_model_paths.yaml`
+directory, and an argument that is a relative path there (`raw`, `./out`) is refused. A node pack or weights kept in the test's folder go in an `extra_model_paths.yaml`
 (`custom_nodes:` and model folders), so nothing is cloned or linked into the ComfyUI install.
 
 ```toml

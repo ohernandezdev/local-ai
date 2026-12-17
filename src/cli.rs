@@ -390,7 +390,13 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launc
             if name == "comfy" && svc.has_unit() {
                 let was = comfy::current(svc.unit_arg());
                 if comfy::apply(cfg, svc.unit_arg(), launch)
-                    && system::unit_active(svc) == Some(true)
+                    && matches!(
+                        text::strip(
+                            &run(&["systemctl", "--user", "is-active", svc.unit_arg()], None)
+                                .stdout
+                        ),
+                        "active" | "activating" | "reloading"
+                    )
                 {
                     verb = "restart";
                     crate::say!(
@@ -748,7 +754,12 @@ fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
     {
         die(&format!("restore: {file}: services.comfy.launch: {err}"), 2);
     }
-    let mut busy = gpu_busy_elsewhere(cfg);
+    let saved_pids: Vec<Value> = svcs
+        .values()
+        .map(|e| e["unmanaged_process"]["pid"].clone())
+        .filter(|p| !p.is_null())
+        .collect();
+    let mut busy = gpu_busy_elsewhere(cfg, &saved_pids);
     let comfy = cfg.svc("comfy");
     if busy.is_none()
         && !force
@@ -844,7 +855,8 @@ fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
 }
 
 /// Why the GPU is not ours to switch now, if it is someone else's.
-fn gpu_busy_elsewhere(cfg: &Config) -> Option<String> {
+/// `known`: pids of hand-started processes the saved state already had (they are part of what restore restores).
+fn gpu_busy_elsewhere(cfg: &Config, known: &[Value]) -> Option<String> {
     if let Some(lock) = &cfg.gpu_lock
         && job::lock_held(lock)
         && !job::held_by_caller(lock)
@@ -871,6 +883,7 @@ fn gpu_busy_elsewhere(cfg: &Config) -> Option<String> {
         if svc.has_unit()
             && let Some(s) = system::stray(cfg, svc)
             && !s["kind"].is_null()
+            && !known.contains(&s["pid"])
         {
             return Some(format!(
                 "pid {} ({}) holds the {o} port and local-ai does not manage it",
@@ -1331,38 +1344,50 @@ const RUN_USAGE: &str = "usage: local-ai run [--force] [--gpu] [--name NAME] [--
 /// `run --gpu`: free the GPU for a job. Managed units are stopped; a llama-server or ComfyUI started by hand (maybe
 /// another test's) is stopped only with --force; any other program on a service port is not ours to judge: left alone.
 fn free_gpu_for_job(cfg: &Config, job: &str, force: bool) {
+    // every refusal first, so that a refusal stops nothing
+    let mut strays = Vec::new();
     for o in ["llm", "comfy"] {
         let svc = cfg.svc(o);
         if !svc.has_unit() {
             continue;
         }
-        if let Some(s) = system::stray(cfg, svc) {
-            if s["kind"].is_null() {
-                eprintln!(
-                    "local-ai: {o}: port {} is held by pid {} ({}), not llama-server/ComfyUI; left running",
+        let Some(s) = system::stray(cfg, svc) else {
+            continue;
+        };
+        if s["kind"].is_null() {
+            eprintln!(
+                "local-ai: {o}: port {} is held by pid {} ({}), not llama-server/ComfyUI; left running",
+                svc.port,
+                show(&s["pid"]),
+                text::head(&show(&s["cmd"]), 80)
+            );
+        } else if !force {
+            die(
+                &format!(
+                    "run --gpu: {o} port {} is held by a process local-ai does not manage (pid {}: {}), maybe \
+                     another test's. Wait for it, stop it, or pass --force to stop it",
                     svc.port,
                     show(&s["pid"]),
-                    text::head(&show(&s["cmd"]), 80)
-                );
-            } else if !force {
-                die(
-                    &format!(
-                        "run --gpu: {o} port {} is held by a process local-ai does not manage (pid {}: {}), maybe \
-                         another test's. Wait for it, stop it, or pass --force to stop it",
-                        svc.port,
-                        show(&s["pid"]),
-                        text::head(&show(&s["cmd"]), 100)
-                    ),
-                    1,
-                );
-            } else {
-                eprintln!(
-                    "local-ai: {o}: stopping unmanaged process pid {} (--force; the GPU goes to {job})",
-                    show(&s["pid"])
-                );
-                system::kill(pid_of(&s), 15);
-                system::sleep(3.0);
-            }
+                    text::head(&show(&s["cmd"]), 100)
+                ),
+                1,
+            );
+        } else {
+            strays.push((o, s));
+        }
+    }
+    for (o, s) in strays {
+        eprintln!(
+            "local-ai: {o}: stopping unmanaged process pid {} (--force; the GPU goes to {job})",
+            show(&s["pid"])
+        );
+        system::kill(pid_of(&s), 15);
+        system::sleep(3.0);
+    }
+    for o in ["llm", "comfy"] {
+        let svc = cfg.svc(o);
+        if !svc.has_unit() {
+            continue;
         }
         if system::unit_active(svc) == Some(true) {
             eprintln!("local-ai: {o}: stopping (the GPU goes to {job})");
@@ -1584,7 +1609,14 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         Err(e) => crash(system::os_error_name(&e), &system::errno_text(&e)),
     };
     RUN_CHILD.store(child.id() as i32, Ordering::SeqCst);
-    let watch = job::Watch::start(cfg, unit.clone(), child.id(), lock, gpu || watchdog);
+    let watch = job::Watch::start(
+        cfg,
+        unit.clone(),
+        child.id(),
+        lock,
+        gpu || watchdog,
+        gpu || stats.is_some(),
+    );
     unsafe {
         // Ctrl-C reaches the command itself (same process group); SIGTERM/SIGHUP are passed on to it.
         libc::signal(libc::SIGINT, libc::SIG_IGN);

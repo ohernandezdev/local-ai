@@ -87,6 +87,31 @@ pub fn unit_memory(unit: &str) -> Value {
            "description": get(&vals, "Description").unwrap_or_default()})
 }
 
+/// A unit's anonymous memory (memory.stat `anon`): what stopping it gives back beyond the page cache, which
+/// MemAvailable already counts as free.
+fn unit_anon_bytes(unit: &str) -> Option<f64> {
+    let cg = system::run_stdout(
+        &[
+            "systemctl",
+            "--user",
+            "show",
+            unit,
+            "-p",
+            "ControlGroup",
+            "--value",
+        ],
+        None,
+    )?;
+    let cg = text::strip(&cg);
+    if cg.is_empty() {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/sys/fs/cgroup{cg}/memory.stat")).ok()?;
+    stat.lines()
+        .find_map(|l| l.strip_prefix("anon "))
+        .and_then(|n| n.trim().parse().ok())
+}
+
 /// Active `local-ai run` scopes (unit names).
 pub fn run_scope_units() -> Vec<String> {
     let pattern = format!("{RUN_PREFIX}*");
@@ -421,10 +446,7 @@ pub fn guard_capped(
     if cfg.min_available_gb > 0.0 {
         let mem = system_memory();
         // units about to be stopped (GPU jobs before `up`) give their RAM back
-        let freed: f64 = stopping
-            .iter()
-            .filter_map(|u| unit_memory(u)["current_bytes"].as_f64())
-            .sum();
+        let freed: f64 = stopping.iter().filter_map(|u| unit_anon_bytes(u)).sum();
         let avail = mem["available_bytes"].as_f64().unwrap_or(0.0) + freed;
         if avail < cfg.min_available_gb * GIB {
             let mut lines = vec![format!(

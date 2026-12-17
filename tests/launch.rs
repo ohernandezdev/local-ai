@@ -803,6 +803,7 @@ fn a_gpu_job_does_not_kill_an_unmanaged_comfyui_without_force() {
     }
     let w = world();
     let config = w.config("");
+    assert_eq!(cli(&config, &["up", "llm"], &[]).code, 0);
     // a ComfyUI started by hand: argv has main.py, cwd is the ComfyUI dir (parent of models_dir)
     let dir = w.tmp.path();
     let mut stray = Command::new(test_exe())
@@ -820,7 +821,9 @@ fn a_gpu_job_does_not_kill_an_unmanaged_comfyui_without_force() {
     kill(&mut stray);
     assert_eq!(r.code, 1, "{}", r.stderr);
     assert!(r.stderr.contains("maybe another test's"), "{}", r.stderr);
+    assert!(active(LLM), "the refusal stopped the LLM first");
     assert!(alive, "the unmanaged ComfyUI was stopped");
+    assert_eq!(cli(&config, &["down", "llm"], &[]).code, 0);
     // any other program on a service port (here a `node` on the LLM port) is not ours: left alone, the job runs
     let mut other = spawn_helper(
         &format!("listen:{LLM_PORT}"),
@@ -1378,4 +1381,85 @@ fn without_a_lock_a_gpu_job_still_waits_for_the_running_one() {
         "{}",
         r.stderr
     );
+}
+
+#[test]
+fn the_caller_holding_the_lock_still_waits_for_its_running_gpu_job() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = w.config("");
+    let r = sh(
+        &format!(
+            "exec 9>{l}; flock 9; {b} run --gpu --name t-one -- sleep 3 & sleep 1.5; {b} run --gpu --name t-two -- true; wait",
+            l = w.tmp.join("gpu.lock").display(),
+            b = bin().display()
+        ),
+        &[("LOCAL_AI_CONFIG", config.to_str().unwrap())],
+    );
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(
+        r.stderr
+            .contains("waiting for GPU job local-ai-run-t-one.scope to end"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[test]
+fn restore_counts_a_hand_started_comfyui_it_saved_as_part_of_the_state() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = w.config("");
+    let mut stray = Command::new(test_exe())
+        .args(helper_args())
+        .arg("main.py")
+        .current_dir(w.tmp.path())
+        .env("LOCAL_AI_TEST_HELPER", format!("listen:{COMFY_PORT}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_port(COMFY_PORT);
+    let saved = w
+        .tmp
+        .write("before.json", &w.cli(&["status", "--json"]).stdout);
+    let r = cli(&config, &["restore", saved.to_str().unwrap()], &[]);
+    let alive = stray.try_wait().unwrap().is_none();
+    kill(&mut stray);
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(!r.stdout.contains("left as they are"), "{}", r.stdout);
+    assert!(
+        r.stdout
+            .contains("comfy: it was a process local-ai does not manage"),
+        "{}",
+        r.stdout
+    );
+    assert!(alive);
+}
+
+#[test]
+fn relative_paths_after_the_double_dash_are_refused() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = w.config("");
+    std::fs::create_dir_all(w.tmp.join("raw")).unwrap();
+    for arg in ["raw", "./out", "../x"] {
+        let r = sh(
+            &format!(
+                "cd {d} && {b} up comfy -- --output-directory {arg}",
+                d = w.tmp.path().display(),
+                b = bin().display()
+            ),
+            &[("LOCAL_AI_CONFIG", config.to_str().unwrap())],
+        );
+        assert_eq!(r.code, 2, "{arg}: {}", r.all());
+        assert!(r.stderr.contains("give an absolute path"), "{}", r.stderr);
+    }
+    assert!(!active(COMFY));
 }

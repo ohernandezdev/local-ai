@@ -736,6 +736,19 @@ fn drop_in_takes_the_config_values() {
 }
 
 #[test]
+fn lowercase_sizes_are_written_as_systemd_reads_them() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (r, d) = install("memory_max = \"20g\"\nmemory_swap_max = \"INFINITY\"\n");
+    assert_eq!(r.code, 0, "{}", r.all());
+    let conf = std::fs::read_to_string(
+        d.join(".config/systemd/user/local-ai-llm.service.d/memory-guard.conf"),
+    )
+    .unwrap();
+    assert!(conf.contains("MemoryMax=20G\n"), "{conf}");
+    assert!(conf.contains("MemorySwapMax=infinity\n"), "{conf}");
+}
+
+#[test]
 fn defaults_match_the_stopgap() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (r, d) = install("");

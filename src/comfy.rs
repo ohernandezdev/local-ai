@@ -142,6 +142,20 @@ pub fn resolve(cfg: &Config, profile: Option<&str>, extra: &[String]) -> Option<
             }
         }
     }
+    // the unit runs in ComfyUI's directory, not the caller's: a relative path would point somewhere else
+    for a in extra {
+        let rel = !a.starts_with('-')
+            && !a.starts_with('/')
+            && (a.starts_with("./") || a.starts_with("../") || std::path::Path::new(a).exists());
+        if rel {
+            die(
+                &format!(
+                    "'{a}' is a path relative to your directory, but ComfyUI does not run there: give an absolute path"
+                ),
+                2,
+            );
+        }
+    }
     l.args.extend(extra.iter().cloned());
     if let Err(e) = check_args(&l.args) {
         die(&e, 2);
