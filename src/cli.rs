@@ -1222,7 +1222,7 @@ const RUN_USAGE: &str = "usage: local-ai run [--force] [--gpu] [--name NAME] [--
                          [--stats FILE] [--] <command> [args...]";
 
 /// `run --gpu`: free the GPU for a job. Managed units are stopped; a llama-server or ComfyUI started by hand (maybe
-/// another test's) is stopped only with --force.
+/// another test's) is stopped only with --force; any other program on a service port is not ours to judge: left alone.
 fn free_gpu_for_job(cfg: &Config, job: &str, force: bool) {
     for o in ["llm", "comfy"] {
         let svc = cfg.svc(o);
@@ -1230,7 +1230,14 @@ fn free_gpu_for_job(cfg: &Config, job: &str, force: bool) {
             continue;
         }
         if let Some(s) = system::stray(cfg, svc) {
-            if !force {
+            if s["kind"].is_null() {
+                eprintln!(
+                    "local-ai: {o}: port {} is held by pid {} ({}), not llama-server/ComfyUI; left running",
+                    svc.port,
+                    show(&s["pid"]),
+                    text::head(&show(&s["cmd"]), 80)
+                );
+            } else if !force {
                 die(
                     &format!(
                         "run --gpu: {o} port {} is held by a process local-ai does not manage (pid {}: {}), maybe \
@@ -1241,13 +1248,14 @@ fn free_gpu_for_job(cfg: &Config, job: &str, force: bool) {
                     ),
                     1,
                 );
+            } else {
+                eprintln!(
+                    "local-ai: {o}: stopping unmanaged process pid {} (--force; the GPU goes to {job})",
+                    show(&s["pid"])
+                );
+                system::kill(pid_of(&s), 15);
+                system::sleep(3.0);
             }
-            eprintln!(
-                "local-ai: {o}: stopping unmanaged process pid {} (--force; the GPU goes to {job})",
-                show(&s["pid"])
-            );
-            system::kill(pid_of(&s), 15);
-            system::sleep(3.0);
         }
         if system::unit_active(svc) == Some(true) {
             eprintln!("local-ai: {o}: stopping (the GPU goes to {job})");

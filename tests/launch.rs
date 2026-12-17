@@ -578,6 +578,24 @@ fn a_gpu_job_does_not_kill_an_unmanaged_comfyui_without_force() {
     assert_eq!(r.code, 1, "{}", r.stderr);
     assert!(r.stderr.contains("maybe another test's"), "{}", r.stderr);
     assert!(alive, "the unmanaged ComfyUI was stopped");
+    // any other program on a service port (here a `node` on the LLM port) is not ours: left alone, the job runs
+    let mut other = spawn_helper(
+        &format!("listen:{LLM_PORT}"),
+        w.tmp.path(),
+        Some("node"),
+        false,
+    );
+    wait_port(LLM_PORT);
+    let r = cli(&config, &["run", "--gpu", "--", "true"], &[]);
+    let alive = other.try_wait().unwrap().is_none();
+    kill(&mut other);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("not llama-server/ComfyUI; left running"),
+        "{}",
+        r.stderr
+    );
+    assert!(alive, "the foreign program was stopped");
 }
 
 // ---- watchdog, stats, caps ----
