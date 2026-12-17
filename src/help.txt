@@ -12,19 +12,31 @@ SERVICES
 
 COMMANDS
   up [svc]          start a service and wait until it answers (default: llm)
+  up comfy [--profile NAME] [-- ARGS...]
+                    ComfyUI with a test's own flags: a [comfy.profiles.NAME] (args, memory_max) and/or ComfyUI
+                    arguments after -- (use absolute paths). Same unit, so it shows in status and the LLM still
+                    stops it. `up comfy` without them, or `down comfy`, goes back to the default command.
   down [svc]        stop services (default: gpu = llm + comfy)
   restart [svc]     stop + start (default: llm)
                     up/down/restart also stop a llama-server or ComfyUI started by hand on the service port.
                     Any other program on that port is left alone and the command fails; --force stops it too.
-  status            what is running, URLs, loaded LLM model, VRAM          (--json)
+  status            what is running, URLs, loaded LLM model, ComfyUI launch, GPU jobs, GPU lock, VRAM  (--json)
+  restore <file>    put llm / comfy / firecrawl back as a saved `status --json` had them (managed ones only)
   models            LLM models + ComfyUI pipelines and model files          (--json)
   load <model>      load an LLM model now; unloads the other
   unload [model]    unload the loaded LLM model (frees VRAM, router stays up)
   test [svc]        end-to-end check: LLM answer + tok/s, ComfyUI stats    (--json; default: running ones)
   gpu               GPU usage: VRAM, temperature, power, processes          (--json)
   run [--force] [--] <cmd...>
-                    run a model by hand (a bench, strata, llama-server) inside its own systemd scope with the
-                    same RAM cap as the service: past memory_max only that command is killed, never the desktop
+                    run a model by hand (a bench, strata, llama-server, a test's venv script) inside its own systemd
+                    scope with the same RAM cap as the service: past memory_max only that command is killed, never
+                    the desktop. A watchdog stops it when MemAvailable or swap cross the [run] limits, and it ends
+                    with a line of peaks: VRAM (card and job), RAM, lowest MemAvailable, swap growth.
+      --gpu         the job owns the GPU: waits for the [gpu] lock, stops llm/comfy first (then checks RAM),
+                    `up llm|comfy` and `down` stop it, status lists it with its VRAM
+      --name NAME   scope local-ai-run-NAME.scope, shown by name in status
+      --memory-max SIZE / --memory-swap-max SIZE   this run's cap instead of [llm] memory_max
+      --stats FILE  write the peaks, exit code and watchdog verdict as JSON
   logs <svc> [-f]   service logs (systemd journal / docker compose)
   monitor           live dashboard: services, GPU, LLM prompt/cache/tok/s per request, ComfyUI queue, logs
                     (alias: top; --once one frame, --json one snapshot, --watch NDJSON event stream for agents,

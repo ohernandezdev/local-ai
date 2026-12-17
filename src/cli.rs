@@ -1,8 +1,10 @@
 //! The commands. Argument handling is deliberately loose and positional (flags anywhere, extra words ignored), and
 //! every message, JSON key and exit code is part of the interface agents and scripts rely on.
 
+use crate::comfy::{self, Launch};
 use crate::config::{Config, GIB, OOM_SCORE_ADJ, RUN_PREFIX, size_bytes};
 use crate::http::{self, HttpErr};
+use crate::job;
 use crate::memory::{self, gib};
 use crate::paths;
 use crate::system::{self, may_stop, run};
@@ -284,7 +286,19 @@ fn unload_and_wait(cfg: &Config, model: &Value) -> Res<()> {
 
 // ---------- commands ----------
 
-fn cmd_up(cfg: &Config, target: Option<&str>, force: bool) {
+/// GPU jobs (`local-ai run --gpu`) running now: (scope unit, name).
+fn gpu_jobs(cfg: &Config) -> Vec<(String, String)> {
+    memory::run_scope_units()
+        .into_iter()
+        .filter(|u| text::truthy(&job::scope_extra(cfg, u, None)["gpu"]))
+        .map(|u| {
+            let n = job::run_name(&u).unwrap_or_else(|| u.clone());
+            (u, n)
+        })
+        .collect()
+}
+
+fn cmd_up(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launch>) {
     for name in expand(cfg, target, "llm") {
         let svc = cfg.svc(&name);
         if name == "firecrawl" {
@@ -326,6 +340,10 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool) {
                 system::kill(pid_of(s), 15);
                 system::sleep(3.0);
             }
+            for (unit, job) in gpu_jobs(cfg) {
+                // the job's scope has Conflicts= on this unit: systemd stops it when the unit starts
+                crate::say!("{job}: stopping GPU job {unit} (shares the GPU with {name})");
+            }
             for o in ["llm", "comfy"].into_iter().filter(|o| *o != name) {
                 let osvc = cfg.svc(o);
                 if system::unit_active(osvc) == Some(true) {
@@ -349,8 +367,28 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool) {
                     None => {}
                 }
             }
+            let mut verb = "start";
+            if name == "comfy" && svc.has_unit() {
+                let was = comfy::current(svc.unit_arg());
+                if comfy::apply(cfg, svc.unit_arg(), launch)
+                    && system::unit_active(svc) == Some(true)
+                {
+                    verb = "restart";
+                    crate::say!(
+                        "comfy: restarting it: running with {}, asked for {}",
+                        was.map(|l| l.describe())
+                            .unwrap_or_else(|| "the default command".into()),
+                        launch
+                            .map(|l| l.describe())
+                            .unwrap_or_else(|| "the default command".into())
+                    );
+                }
+                if let Some(l) = launch {
+                    crate::say!("comfy: launch {}", l.describe());
+                }
+            }
             crate::say!("{name}: starting ...");
-            let r = run(&["systemctl", "--user", "start", svc.unit_arg()], None);
+            let r = run(&["systemctl", "--user", verb, svc.unit_arg()], None);
             if r.code != 0 {
                 die(
                     &format!(
@@ -404,6 +442,15 @@ fn firecrawl_dir(cfg: &Config) -> &Path {
 
 fn cmd_down(cfg: &Config, target: Option<&str>, force: bool) {
     let mut blocked = Vec::new();
+    if matches!(
+        target.filter(|t| !t.is_empty()).unwrap_or("gpu"),
+        "gpu" | "all"
+    ) {
+        for (unit, job) in gpu_jobs(cfg) {
+            run(&["systemctl", "--user", "stop", &unit], None);
+            crate::say!("{job}: stopped GPU job {unit}");
+        }
+    }
     for name in expand(cfg, target, "gpu") {
         let svc = cfg.svc(&name);
         if name == "firecrawl" {
@@ -417,6 +464,9 @@ fn cmd_down(cfg: &Config, target: Option<&str>, force: bool) {
         }
         let was = system::unit_active(svc);
         run(&["systemctl", "--user", "stop", svc.unit_arg()], None);
+        if name == "comfy" && svc.has_unit() {
+            comfy::apply(cfg, svc.unit_arg(), None); // back to the default command
+        }
         let mut st = system::stray(cfg, svc);
         if let Some(s) = &st {
             if !may_stop(s, force) {
@@ -442,11 +492,11 @@ fn cmd_down(cfg: &Config, target: Option<&str>, force: bool) {
     }
 }
 
-fn cmd_restart(cfg: &Config, target: Option<&str>, force: bool) {
+fn cmd_restart(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launch>) {
     let t = Some(target.filter(|t| !t.is_empty()).unwrap_or("llm"));
     cmd_down(cfg, t, force);
     system::sleep(1.0);
-    cmd_up(cfg, t, force);
+    cmd_up(cfg, t, force, launch);
 }
 
 fn cmd_status(cfg: &Config, as_json: bool) {
@@ -462,7 +512,14 @@ fn cmd_status(cfg: &Config, as_json: bool) {
         );
         e.insert("description".into(), json!(s.desc));
         if s.has_unit() {
-            e.insert("unit_active".into(), json!(system::unit_active(s)));
+            let active = system::unit_active(s);
+            e.insert("unit_active".into(), json!(active));
+            if s.name == "comfy"
+                && active == Some(true)
+                && let Some(l) = comfy::current(s.unit_arg())
+            {
+                e.insert("launch".into(), l.to_json());
+            }
             if let Some(st) = system::stray(cfg, s) {
                 e.insert("unmanaged_process".into(), st);
             }
@@ -486,8 +543,19 @@ fn cmd_status(cfg: &Config, as_json: bool) {
         .into_iter()
         .filter(|p| !text::truthy(&p["in_service"]))
         .collect();
-    let mem = memory::status_memory(cfg, &outside);
-    let obj = json!({"services": Value::Object(svcs.clone()), "gpu": g, "memory": mem});
+    let mut mem = memory::status_memory(cfg, &outside);
+    if let Some(runs) = mem["runs"].as_array_mut() {
+        for r in runs {
+            let extra = job::scope_extra(cfg, &show(&r["unit"]), g.as_ref());
+            if let (Value::Object(r), Value::Object(x)) = (r, extra) {
+                r.extend(x);
+            }
+        }
+    }
+    let mut obj = json!({"services": Value::Object(svcs.clone()), "gpu": g, "memory": mem});
+    if let Some(lock) = &cfg.gpu_lock {
+        obj["gpu_lock"] = job::lock_status(lock);
+    }
     let mut lines = Vec::new();
     for (name, e) in &svcs {
         let running = text::truthy(&e["running"]);
@@ -512,6 +580,15 @@ fn cmd_status(cfg: &Config, as_json: bool) {
         }
         if let Some(u) = e.get("unmanaged_process").filter(|u| text::truthy(u)) {
             extra += &format!("  [unmanaged pid {}]", show(&u["pid"]));
+        }
+        if let Some(l) = e.get("launch") {
+            let l = comfy::current(cfg.svc(name).unit_arg()).unwrap_or(Launch {
+                profile: l["profile"].as_str().map(String::from),
+                args: vec![],
+                memory_max: None,
+                memory_swap_max: None,
+            });
+            extra += &format!("  [{}]", text::head(&l.describe(), 100));
         }
         lines.push(format!(
             "{mark} {} {}  {}{extra}",
@@ -542,8 +619,26 @@ fn cmd_status(cfg: &Config, as_json: bool) {
         }
     }
     for r in obj["memory"]["runs"].as_array().unwrap() {
+        let mut tags = Vec::new();
+        if text::truthy(&r["gpu"]) {
+            tags.push("GPU".to_string());
+        }
+        if let Some(v) = r["vram_mib"].as_i64().filter(|v| *v > 0) {
+            tags.push(format!("{v} MiB VRAM"));
+        }
+        if let Some(t) = r["elapsed_s"].as_f64() {
+            tags.push(job::fmt_secs(t));
+        }
+        if let Some(p) = r["pids"].as_array().and_then(|p| p.first()) {
+            tags.push(format!("pid {p}"));
+        }
+        let tags = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", tags.join(", "))
+        };
         lines.push(format!(
-            "◆ run scope         {}  {}: {}",
+            "◆ run scope         {}  {}{tags}: {}",
             memory::fmt_mem(r, 16),
             show(&r["unit"]),
             text::head(
@@ -574,7 +669,110 @@ fn cmd_status(cfg: &Config, as_json: bool) {
     if let Some(g) = &obj["gpu"].as_object() {
         lines.push(format!("\n{}", gpu_line(g)));
     }
+    if let Some(l) = obj.get("gpu_lock") {
+        let holders: Vec<String> = l["holders"]
+            .as_array()
+            .map(|h| {
+                h.iter()
+                    .map(|h| format!("pid {} ({})", h["pid"], text::head(&show(&h["cmd"]), 60)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        lines.push(format!(
+            "GPU lock {}: {}",
+            show(&l["path"]),
+            if !text::truthy(&l["held"]) {
+                "free".to_string()
+            } else if holders.is_empty() {
+                "held".to_string()
+            } else {
+                format!("held by {}", holders.join(", "))
+            }
+        ));
+    }
     emit(&obj, as_json, &lines.join("\n"));
+}
+
+/// `restore <file>`: bring llm, comfy and firecrawl back to a saved `status --json`. Only services local-ai manages
+/// are stopped or started; a process started by hand (maybe another test's) is left alone.
+fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
+    let usage = "usage: local-ai restore <file>   (the output of `local-ai status --json` saved before the work)";
+    let file = file.unwrap_or_else(|| die(usage, 2));
+    let raw = std::fs::read_to_string(file)
+        .unwrap_or_else(|e| die(&format!("restore: cannot read {file}: {e}"), 1));
+    let saved: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let Some(svcs) = saved["services"].as_object() else {
+        die(
+            &format!("restore: {file} is not a `local-ai status --json` output\n{usage}"),
+            2,
+        );
+    };
+    let was_up = |n: &str| svcs.get(n).is_some_and(|e| text::truthy(&e["running"]));
+    let was_managed = |n: &str| {
+        svcs.get(n)
+            .is_some_and(|e| n == "firecrawl" || e["unit_active"] == json!(true))
+    };
+    // stop first: llm and comfy share the GPU
+    for name in cfg.names() {
+        if svcs.get(&name).is_none() || was_up(&name) {
+            continue;
+        }
+        let svc = cfg.svc(&name);
+        if name == "firecrawl" {
+            if healthy(cfg, &name) {
+                cmd_down(cfg, Some("firecrawl"), false);
+            }
+        } else if system::unit_active(svc) == Some(true) {
+            run(&["systemctl", "--user", "stop", svc.unit_arg()], None);
+            crate::say!("{name}: stopped (it was down)");
+        }
+        if name == "comfy" && svc.has_unit() {
+            comfy::apply(cfg, svc.unit_arg(), None);
+        }
+    }
+    for name in cfg.names() {
+        if !was_up(&name) {
+            continue;
+        }
+        let e = &svcs[&name];
+        let svc = cfg.svc(&name);
+        if !was_managed(&name) {
+            let pid = e["unmanaged_process"]["pid"].clone();
+            crate::say!(
+                "{name}: it was a process local-ai does not manage (pid {}); {}",
+                show(&pid),
+                if healthy(cfg, &name) {
+                    "something answers on its port, left alone"
+                } else {
+                    "not restarted"
+                }
+            );
+            continue;
+        }
+        if name != "firecrawl"
+            && let Some(s) = system::stray(cfg, svc)
+        {
+            crate::say!(
+                "{name}: port {} is held by a process local-ai does not manage (pid {}: {}); left alone",
+                svc.port,
+                show(&s["pid"]),
+                text::head(&show(&s["cmd"]), 80)
+            );
+            continue;
+        }
+        let launch = if name == "comfy" {
+            Launch::from_json(&e["launch"])
+        } else {
+            None
+        };
+        cmd_up(cfg, Some(&name), false, launch.as_ref());
+        if name == "llm"
+            && let Some(m) = e["loaded_models"].as_array().and_then(|m| m.first())
+        {
+            cmd_load(cfg, Some(&show(m)), force)?;
+        }
+    }
+    Ok(())
 }
 
 fn gpu_line(g: &Obj) -> String {
@@ -732,7 +930,7 @@ fn cmd_load(cfg: &Config, model: Option<&str>, force: bool) -> Res<()> {
     };
     let was_up = healthy(cfg, "llm");
     if !was_up {
-        cmd_up(cfg, Some("llm"), force); // runs the guard
+        cmd_up(cfg, Some("llm"), force, None); // runs the guard
     }
     let mv = json!(model);
     let ids: Vec<Value> = llm_models(cfg)
@@ -1020,30 +1218,123 @@ fn random_hex3() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+const RUN_USAGE: &str = "usage: local-ai run [--force] [--gpu] [--name NAME] [--memory-max SIZE] [--memory-swap-max SIZE] \
+                         [--stats FILE] [--] <command> [args...]";
+
+/// `run --gpu`: free the GPU for a job. Managed units are stopped; a llama-server or ComfyUI started by hand (maybe
+/// another test's) is stopped only with --force.
+fn free_gpu_for_job(cfg: &Config, job: &str, force: bool) {
+    for o in ["llm", "comfy"] {
+        let svc = cfg.svc(o);
+        if !svc.has_unit() {
+            continue;
+        }
+        if let Some(s) = system::stray(cfg, svc) {
+            if !force {
+                die(
+                    &format!(
+                        "run --gpu: {o} port {} is held by a process local-ai does not manage (pid {}: {}), maybe \
+                         another test's. Wait for it, stop it, or pass --force to stop it",
+                        svc.port,
+                        show(&s["pid"]),
+                        text::head(&show(&s["cmd"]), 100)
+                    ),
+                    1,
+                );
+            }
+            eprintln!(
+                "local-ai: {o}: stopping unmanaged process pid {} (--force; the GPU goes to {job})",
+                show(&s["pid"])
+            );
+            system::kill(pid_of(&s), 15);
+            system::sleep(3.0);
+        }
+        if system::unit_active(svc) == Some(true) {
+            eprintln!("local-ai: {o}: stopping (the GPU goes to {job})");
+            run(&["systemctl", "--user", "stop", svc.unit_arg()], None);
+        }
+    }
+}
+
 fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     let mut force = false;
+    let mut gpu = false;
+    let mut name: Option<String> = None;
+    let mut memory_max = cfg.memory_max.clone();
+    let mut memory_swap_max = cfg.memory_swap_max.clone();
+    let mut stats: Option<String> = None;
     let mut i = 0;
     while i < argv.len() && argv[i].starts_with('-') {
-        if argv[i] == "--" {
+        let a = argv[i].as_str();
+        if a == "--" {
             i += 1;
             break;
         }
-        if argv[i] != "--force" {
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) => (f, Some(v.to_string())),
+            None => (a, None),
+        };
+        let takes_value = matches!(
+            flag,
+            "--name" | "--memory-max" | "--memory-swap-max" | "--stats"
+        );
+        if !takes_value && !matches!(a, "--force" | "--gpu") {
             die(
-                &format!(
-                    "run: unknown option '{}'; put the command after --",
-                    argv[i]
-                ),
+                &format!("run: unknown option '{a}'; put the command after --"),
                 2,
             );
         }
-        force = true;
+        let value = if takes_value {
+            match inline {
+                Some(v) => v,
+                None => {
+                    i += 1;
+                    argv.get(i)
+                        .cloned()
+                        .unwrap_or_else(|| die(&format!("run: {flag} needs a value"), 2))
+                }
+            }
+        } else {
+            String::new()
+        };
+        match flag {
+            "--force" => force = true,
+            "--gpu" => gpu = true,
+            "--name" => {
+                if !job::valid_name(&value) {
+                    die(
+                        &format!(
+                            "run: --name '{value}': use letters, digits, '.', '_' or '-' (up to 64)"
+                        ),
+                        2,
+                    );
+                }
+                name = Some(value);
+            }
+            "--stats" => stats = Some(value),
+            _ => {
+                if size_bytes(&value).is_err() {
+                    die(
+                        &format!(
+                            "run: {flag} {} is not a systemd size (e.g. \"48G\", \"512M\", \"infinity\")",
+                            text::quoted(&value)
+                        ),
+                        2,
+                    );
+                }
+                if flag == "--memory-max" {
+                    memory_max = text::strip(&value).to_string();
+                } else {
+                    memory_swap_max = text::strip(&value).to_string();
+                }
+            }
+        }
         i += 1;
     }
     let cmd = &argv[i..];
     if cmd.is_empty() {
-        die("usage: local-ai run [--force] [--] <command> [args...]", 2);
+        die(RUN_USAGE, 2);
     }
     if system::which("systemd-run").is_none() {
         die(
@@ -1052,11 +1343,39 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         );
     }
     let prog = paths::basename(&cmd[0]);
+    let unit = match &name {
+        Some(n) => format!("{RUN_PREFIX}{n}"),
+        None => format!("{RUN_PREFIX}{}-{}", system::getpid(), random_hex3()),
+    };
+    if name.is_some() {
+        let st = run(
+            &["systemctl", "--user", "is-active", &format!("{unit}.scope")],
+            None,
+        );
+        if text::strip(&st.stdout) == "active" {
+            die(
+                &format!(
+                    "run: {unit}.scope is already running; pick another --name or stop it first"
+                ),
+                1,
+            );
+        }
+    }
+    let job_label = name.clone().unwrap_or_else(|| prog.clone());
+    // The lock first (never stop a service while someone else's job holds the GPU), then free the GPU, then check RAM:
+    // a ComfyUI that holds 23 GB must be gone before MemAvailable is measured.
+    let _lock = if gpu {
+        job::acquire_gpu_lock(cfg)
+    } else {
+        None
+    };
+    if gpu {
+        free_gpu_for_job(cfg, &job_label, force);
+    }
     memory::guard(cfg, &format!("run {prog}"), force, true, None);
-    let unit = format!("{RUN_PREFIX}{}-{}", system::getpid(), random_hex3());
     eprintln!(
-        "local-ai: running in {unit}.scope (memory_max {}, memory_swap_max {}, oom_score_adj {OOM_SCORE_ADJ})",
-        cfg.memory_max, cfg.memory_swap_max
+        "local-ai: running in {unit}.scope (memory_max {memory_max}, memory_swap_max {memory_swap_max}, oom_score_adj {OOM_SCORE_ADJ}{})",
+        if gpu { ", owns the GPU" } else { "" }
     );
     let desc = format!(
         "--description=local-ai run: {}",
@@ -1072,12 +1391,20 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     ])
     .args([
         "-p",
-        &format!("MemoryMax={}", cfg.memory_max),
+        &format!("MemoryMax={memory_max}"),
         "-p",
-        &format!("MemorySwapMax={}", cfg.memory_swap_max),
-    ])
-    .arg("--")
-    .args(cmd);
+        &format!("MemorySwapMax={memory_swap_max}"),
+    ]);
+    if gpu {
+        // `up llm` / `up comfy` stop this job, as they stop each other
+        for o in ["llm", "comfy"] {
+            let svc = cfg.svc(o);
+            if svc.has_unit() {
+                c.args(["-p", &format!("Conflicts={}", svc.unit_arg())]);
+            }
+        }
+    }
+    c.arg("--").args(cmd);
     // OOMScoreAdjust= is not a scope property; the value is inherited through systemd-run's exec.
     unsafe {
         c.pre_exec(|| {
@@ -1096,11 +1423,14 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
             }
         });
     }
+    let t0 = system::monotonic();
+    let started_at = system::now();
     let mut child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => crash(system::os_error_name(&e), &system::errno_text(&e)),
     };
     RUN_CHILD.store(child.id() as i32, Ordering::SeqCst);
+    let watch = job::Watch::start(cfg, unit.clone(), child.id());
     unsafe {
         // Ctrl-C reaches the command itself (same process group); SIGTERM/SIGHUP are passed on to it.
         libc::signal(libc::SIGINT, libc::SIG_IGN);
@@ -1115,6 +1445,8 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
             Err(e) => crash(system::os_error_name(&e), &system::errno_text(&e)),
         }
     };
+    let elapsed = system::monotonic() - t0;
+    let peaks = watch.finish();
     let scope = format!("{unit}.scope");
     let result = run(
         &[
@@ -1130,17 +1462,34 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     )
     .stdout;
     run(&["systemctl", "--user", "reset-failed", &scope], None); // a failed scope would stay listed
-    if text::strip(&result) == "oom-kill" {
+    let oom = text::strip(&result) == "oom-kill";
+    if oom {
         eprintln!(
-            "local-ai: the kernel OOM killer stopped {prog}: it went over memory_max = {} (+ memory_swap_max = {}) in \
-             {scope}. Only that scope was killed.",
-            cfg.memory_max, cfg.memory_swap_max
+            "local-ai: the kernel OOM killer stopped {prog}: it went over memory_max = {memory_max} (+ memory_swap_max = \
+             {memory_swap_max}) in {scope}. Only that scope was killed."
         );
     }
-    match st.code() {
+    let code = match st.code() {
         Some(c) => c,
         None => 128 + st.signal().unwrap_or(0),
+    };
+    eprintln!("{}", job::summary(&prog, code, elapsed, &peaks));
+    if let Some(path) = stats {
+        let obj = json!({
+            "command": cmd, "unit": scope, "name": name, "gpu": gpu, "exit_code": code,
+            "started_at": text::float_value((started_at * 1000.0).round() / 1000.0),
+            "elapsed_s": text::float_value((elapsed * 10.0).round() / 10.0),
+            "oom_killed": oom, "watchdog": peaks.watchdog,
+            "memory_max": memory_max, "memory_swap_max": memory_swap_max,
+            "vram_peak_mib": peaks.vram_card_mib, "vram_job_peak_mib": peaks.vram_job_mib,
+            "ram_peak_bytes": peaks.ram_bytes, "mem_available_min_bytes": peaks.mem_available_min,
+            "swap_growth_bytes": peaks.swap_growth_max,
+        });
+        if let Err(e) = std::fs::write(&path, text::dumps_pretty(&obj) + "\n") {
+            eprintln!("local-ai: cannot write --stats {path}: {e}");
+        }
     }
+    code
 }
 
 /// Hidden `__internal <fn> <json-args>`: the pure decisions the Python-side test suite checks, run in this binary.
@@ -1189,6 +1538,35 @@ pub fn main(cfg: &Config, argv: &[String]) -> i32 {
     if argv.first().map(String::as_str) == Some("__internal") {
         return internal(cfg, &argv[1..]);
     }
+    // up/restart comfy [--profile NAME] [-- ComfyUI args...]
+    let mut argv = argv.to_vec();
+    let mut profile: Option<String> = None;
+    let mut extra: Vec<String> = Vec::new();
+    if matches!(
+        argv.first().map(String::as_str),
+        Some("up" | "start" | "restart")
+    ) {
+        if let Some(p) = argv.iter().position(|a| a == "--") {
+            extra = argv.split_off(p + 1);
+            argv.pop();
+        }
+        let mut i = 0;
+        while i < argv.len() {
+            if argv[i] == "--profile" {
+                profile = Some(
+                    argv.get(i + 1)
+                        .cloned()
+                        .unwrap_or_else(|| die("--profile needs a name", 2)),
+                );
+                argv.drain(i..i + 2);
+            } else if let Some(v) = argv[i].strip_prefix("--profile=") {
+                profile = Some(v.to_string());
+                argv.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
     let has = |f: &str| argv.iter().any(|a| a == f);
     let as_json = has("--json");
     let follow = has("-f") || has("--follow");
@@ -1203,9 +1581,20 @@ pub fn main(cfg: &Config, argv: &[String]) -> i32 {
         return 0;
     }
     let (cmd, arg) = (args[0], args.get(1).copied());
+    let launch = if profile.is_some() || !extra.is_empty() {
+        if arg != Some("comfy") {
+            die(
+                "--profile and arguments after -- go with `local-ai up comfy` or `local-ai restart comfy`",
+                2,
+            );
+        }
+        comfy::resolve(cfg, profile.as_deref(), &extra)
+    } else {
+        None
+    };
     let res: Res<i32> = match cmd {
         "up" | "start" => {
-            cmd_up(cfg, arg, force);
+            cmd_up(cfg, arg, force, launch.as_ref());
             Ok(0)
         }
         "down" | "stop" => {
@@ -1213,7 +1602,7 @@ pub fn main(cfg: &Config, argv: &[String]) -> i32 {
             Ok(0)
         }
         "restart" => {
-            cmd_restart(cfg, arg, force);
+            cmd_restart(cfg, arg, force, launch.as_ref());
             Ok(0)
         }
         "status" | "ps" => {
@@ -1226,6 +1615,7 @@ pub fn main(cfg: &Config, argv: &[String]) -> i32 {
         }
         "load" => cmd_load(cfg, arg, force).map(|_| 0),
         "unload" => cmd_unload(cfg, arg).map(|_| 0),
+        "restore" => cmd_restore(cfg, arg, force).map(|_| 0),
         "test" => Ok(cmd_test(cfg, arg, as_json)),
         "gpu" => {
             cmd_gpu(as_json);

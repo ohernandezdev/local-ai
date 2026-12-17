@@ -459,7 +459,8 @@ fn low_memavailable_is_refused_with_numbers_and_top_three() {
         r"only ([\d.]+) GiB of RAM available \(MemAvailable, of ([\d.]+) GiB total\), below min_available_gb = 100000 GiB\. Top RAM users:\n((?:  pid .*\n){3})",
     )
     .unwrap();
-    let top_line = Regex::new(r"^  pid \d+\s+\S+\s+[\d.]+ GiB  \S+").unwrap();
+    // comm can hold spaces ("Unity Main Thre"): up to 15 characters, padded to 16
+    let top_line = Regex::new(r"^  pid \d+\s+.{1,16}?\s+[\d.]+ GiB  \S+").unwrap();
     for args in [&["run", "--", "true"][..], &["up", "llm"]] {
         let r = w.cli(args, Some(&config));
         assert_eq!(r.code, 3, "{}", r.stderr);

@@ -64,6 +64,16 @@ pub struct Config {
     pub memory_max: String,
     pub memory_swap_max: String,
     pub min_available_gb: f64,
+    /// [comfy] command with `~` expanded (as install.sh renders it into the unit): the base of a launch drop-in.
+    pub comfy_command: String,
+    /// [comfy.profiles.NAME] tables, checked when one is used (`up comfy --profile NAME`).
+    pub comfy_profiles: Obj,
+    /// [run] watchdog: stop a `local-ai run` command when MemAvailable falls below this (GiB; 0 = off) ...
+    pub watchdog_min_available_gb: f64,
+    /// ... or when the system's swap grows by more than this since the command started (GiB; 0 = off).
+    pub watchdog_swap_growth_gb: f64,
+    /// [gpu] lock: a flock(1) file that GPU jobs serialize on; `run --gpu` takes it, `status` shows its holder.
+    pub gpu_lock: Option<PathBuf>,
 }
 
 impl Config {
@@ -203,9 +213,12 @@ pub fn load_from(path: &Path) -> Config {
                 "default_model": "", "health": "/health",
                 "memory_max": "38G", "memory_swap_max": "2G", "min_available_gb": 40},
         "comfy": {"port": 8188, "unit": "local-ai-comfy.service", "models_dir": "~/ComfyUI/models", "dir": "",
-                  "health": "/system_stats"},
+                  "health": "/system_stats",
+                  "command": "~/ComfyUI/.venv/bin/python ~/ComfyUI/main.py --listen 127.0.0.1 --port 8188"},
         "firecrawl": {"enabled": false, "port": 3002, "dir": "~/firecrawl", "health": "/"},
         "pipelines": [],
+        "run": {"watchdog_min_available_gb": 8, "watchdog_swap_growth_gb": 2},
+        "gpu": {"lock": ""},
     }) {
         Value::Object(o) => o,
         _ => unreachable!(),
@@ -283,6 +296,51 @@ pub fn load_from(path: &Path) -> Config {
         ),
     };
 
+    let cfg_file = paths::normalize(&path.to_string_lossy());
+    let number = |o: &Obj, section: &str, k: &str| -> f64 {
+        match o.get(k) {
+            Some(v) if text::as_f64(v).is_some() && !v.is_boolean() => {
+                text::as_f64(v).unwrap_or(0.0)
+            }
+            Some(Value::String(s)) if text::parse_float(s).is_some() => {
+                text::parse_float(s).unwrap_or(0.0)
+            }
+            _ => die(
+                &format!("{cfg_file}: [{section}] {k} must be a number of GiB (0 turns it off)"),
+                2,
+            ),
+        }
+    };
+    let table = |s: &str| -> Obj {
+        match cfg.get(s) {
+            Some(Value::Object(o)) => o.clone(),
+            _ => die(&format!("{cfg_file}: [{s}] must be a table"), 2),
+        }
+    };
+    let run_sec = table("run");
+    let gpu_sec = table("gpu");
+    let watchdog_min_available_gb = number(&run_sec, "run", "watchdog_min_available_gb");
+    let watchdog_swap_growth_gb = number(&run_sec, "run", "watchdog_swap_growth_gb");
+    let gpu_lock = match gpu_sec.get("lock") {
+        Some(Value::String(s)) if !text::strip(s).is_empty() => {
+            Some(PathBuf::from(paths::expanduser(text::strip(s))))
+        }
+        Some(Value::String(_)) | None => None,
+        Some(_) => die(
+            &format!("{cfg_file}: [gpu] lock must be a file path (\"\" turns it off)"),
+            2,
+        ),
+    };
+    let comfy_command = text::show(&get(&comfy, "command")).replace('~', &home());
+    let comfy_profiles = match comfy.get("profiles") {
+        None => Obj::new(),
+        Some(Value::Object(o)) => o.clone(),
+        Some(_) => die(
+            &format!("{cfg_file}: [comfy] profiles must be tables: [comfy.profiles.NAME]"),
+            2,
+        ),
+    };
+
     let comfy_models = path_key(&comfy, "models_dir")
         .unwrap_or_else(|| crash("AttributeError", "'str' object has no attribute 'parent'"));
     let comfy_dir = path_key(&comfy, "dir").unwrap_or_else(|| match comfy_models.parent() {
@@ -333,6 +391,11 @@ pub fn load_from(path: &Path) -> Config {
         memory_max: mem[0].clone(),
         memory_swap_max: mem[1].clone(),
         min_available_gb,
+        comfy_command,
+        comfy_profiles,
+        watchdog_min_available_gb,
+        watchdog_swap_growth_gb,
+        gpu_lock,
     }
 }
 

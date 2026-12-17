@@ -87,8 +87,8 @@ pub fn unit_memory(unit: &str) -> Value {
            "description": get(&vals, "Description").unwrap_or_default()})
 }
 
-/// Active `local-ai run` scopes with their RAM and cap.
-pub fn run_scopes() -> Value {
+/// Active `local-ai run` scopes (unit names).
+pub fn run_scope_units() -> Vec<String> {
     let pattern = format!("{RUN_PREFIX}*");
     let out = system::run_stdout(
         &[
@@ -104,13 +104,16 @@ pub fn run_scopes() -> Value {
         None,
     )
     .unwrap_or_default();
-    Value::Array(
-        text::splitlines(&out)
-            .into_iter()
-            .filter(|l| !text::strip(l).is_empty())
-            .map(|l| unit_memory(text::split_ws(l)[0]))
-            .collect(),
-    )
+    text::splitlines(&out)
+        .into_iter()
+        .filter(|l| !text::strip(l).is_empty())
+        .map(|l| text::split_ws(l)[0].to_string())
+        .collect()
+}
+
+/// Active `local-ai run` scopes with their RAM and cap.
+pub fn run_scopes() -> Value {
+    Value::Array(run_scope_units().iter().map(|u| unit_memory(u)).collect())
 }
 
 pub fn system_memory() -> Obj {

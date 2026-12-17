@@ -1,0 +1,306 @@
+//! ComfyUI launches with a test's own flags: `local-ai up comfy --profile NAME -- ARGS...`.
+//!
+//! The ComfyUI unit stays the same unit (so the LLM's `Conflicts=` and the desktop bar keep working). Its start
+//! command is overridden by a runtime drop-in, `$XDG_RUNTIME_DIR/systemd/user/<unit>.d/local-ai-launch.conf`, which
+//! appends the profile's and the command line's arguments to `[comfy] command` and can set a RAM cap. A plain
+//! `local-ai up comfy` and `local-ai down comfy` remove it; being under /run, a reboot removes it too.
+
+use crate::config::{Config, size_bytes};
+use crate::text;
+use crate::{die, system};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+pub const DROPIN: &str = "local-ai-launch.conf";
+const MARK: &str = "# local-ai-launch: ";
+
+/// What a non-default start adds to the ComfyUI unit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Launch {
+    pub profile: Option<String>,
+    pub args: Vec<String>,
+    pub memory_max: Option<String>,
+    pub memory_swap_max: Option<String>,
+}
+
+impl Launch {
+    pub fn to_json(&self) -> Value {
+        json!({"profile": self.profile, "args": self.args, "memory_max": self.memory_max,
+               "memory_swap_max": self.memory_swap_max})
+    }
+
+    /// `profile dwd: --cache-ram 18 24` / `args: --cache-ram 18 24`, for the text status and messages.
+    pub fn describe(&self) -> String {
+        let mut s = match &self.profile {
+            Some(p) => format!("profile {p}"),
+            None => "args".to_string(),
+        };
+        if !self.args.is_empty() {
+            s += &format!(": {}", text::shlex_join(&self.args));
+        }
+        if let Some(m) = &self.memory_max {
+            s += &format!(" (RAM cap {m})");
+        }
+        s
+    }
+}
+
+/// The directory systemd reads runtime drop-ins of a user unit from. `$LOCAL_AI_RUNTIME_UNIT_DIR` overrides it (tests).
+pub fn dropin_path(unit: &str) -> PathBuf {
+    let base = std::env::var("LOCAL_AI_RUNTIME_UNIT_DIR").unwrap_or_else(|_| {
+        let rt = std::env::var("XDG_RUNTIME_DIR")
+            .unwrap_or_else(|_| format!("/run/user/{}", system::getuid()));
+        format!("{rt}/systemd/user")
+    });
+    PathBuf::from(base).join(format!("{unit}.d")).join(DROPIN)
+}
+
+/// Flags that would move ComfyUI off the port local-ai waits on.
+const FORBIDDEN: [&str; 2] = ["--port", "--listen"];
+
+/// The launch asked for, or None for the default start. Bad usage exits 2.
+pub fn resolve(cfg: &Config, profile: Option<&str>, extra: &[String]) -> Option<Launch> {
+    if profile.is_none() && extra.is_empty() {
+        return None;
+    }
+    let mut l = Launch {
+        profile: profile.map(String::from),
+        args: vec![],
+        memory_max: None,
+        memory_swap_max: None,
+    };
+    if let Some(name) = profile {
+        let Some(p) = cfg.comfy_profiles.get(name) else {
+            let mut known: Vec<&String> = cfg.comfy_profiles.keys().collect();
+            known.sort();
+            let known = if known.is_empty() {
+                "none configured: add [comfy.profiles.NAME] to the config".to_string()
+            } else {
+                known
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            die(
+                &format!("unknown ComfyUI profile '{name}'. Profiles: {known}"),
+                2,
+            );
+        };
+        let Value::Object(p) = p else {
+            die(
+                &format!(
+                    "[comfy.profiles.{name}] must be a table (args, memory_max, memory_swap_max)"
+                ),
+                2,
+            );
+        };
+        for k in p.keys() {
+            if !matches!(
+                k.as_str(),
+                "args" | "memory_max" | "memory_swap_max" | "description"
+            ) {
+                die(
+                    &format!(
+                        "[comfy.profiles.{name}] unknown key '{k}' (args, memory_max, memory_swap_max, description)"
+                    ),
+                    2,
+                );
+            }
+        }
+        match p.get("args") {
+            None => {}
+            Some(Value::Array(a)) if a.iter().all(Value::is_string) => {
+                l.args = a
+                    .iter()
+                    .map(|v| crate::paths::expanduser(v.as_str().unwrap_or("")))
+                    .collect();
+            }
+            Some(_) => die(
+                &format!(
+                    "[comfy.profiles.{name}] args must be a list of strings, e.g. [\"--cache-ram\", \"18\"]"
+                ),
+                2,
+            ),
+        }
+        for key in ["memory_max", "memory_swap_max"] {
+            let Some(v) = p.get(key) else { continue };
+            let s = text::strip(&text::show(v)).to_string();
+            if !v.is_string() || size_bytes(&s).is_err() {
+                die(
+                    &format!(
+                        "[comfy.profiles.{name}] {key} = {} is not a systemd size (e.g. \"48G\", \"512M\", \"infinity\")",
+                        text::quoted(&text::show(v))
+                    ),
+                    2,
+                );
+            }
+            if key == "memory_max" {
+                l.memory_max = Some(s);
+            } else {
+                l.memory_swap_max = Some(s);
+            }
+        }
+    }
+    l.args.extend(extra.iter().cloned());
+    for a in &l.args {
+        let flag = a.split('=').next().unwrap_or("");
+        if FORBIDDEN.contains(&flag) {
+            die(
+                &format!(
+                    "{flag} can't be changed per launch: local-ai waits for ComfyUI on [comfy] port. Change the config instead"
+                ),
+                2,
+            );
+        }
+        if a.contains('\n') {
+            die("a ComfyUI argument can't contain a newline", 2);
+        }
+    }
+    Some(l)
+}
+
+/// One argument in systemd's command-line syntax: double-quoted, `\` and `"` escaped, `%` and `$` doubled.
+pub fn systemd_quote(a: &str) -> String {
+    let mut s = String::from("\"");
+    for c in a.chars() {
+        match c {
+            '\\' => s.push_str("\\\\"),
+            '"' => s.push_str("\\\""),
+            '%' => s.push_str("%%"),
+            '$' => s.push_str("$$"),
+            _ => s.push(c),
+        }
+    }
+    s.push('"');
+    s
+}
+
+/// The drop-in file for a launch.
+pub fn render(cfg: &Config, l: &Launch) -> String {
+    let mut exec = cfg.comfy_command.clone();
+    for a in &l.args {
+        exec.push(' ');
+        exec.push_str(&systemd_quote(a));
+    }
+    let mut s = format!(
+        "# Written by `local-ai up comfy` for this start only; `local-ai up comfy` (no flags) or `local-ai down comfy`\n\
+         # removes it, and so does a reboot (it lives under /run).\n\
+         {MARK}{}\n[Service]\nExecStart=\nExecStart={exec}\n",
+        text::dumps(&l.to_json())
+    );
+    if let Some(m) = &l.memory_max {
+        s += &format!(
+            "MemoryMax={m}\nOOMScoreAdjust={}\n",
+            crate::config::OOM_SCORE_ADJ
+        );
+    }
+    if let Some(m) = &l.memory_swap_max {
+        s += &format!("MemorySwapMax={m}\n");
+    }
+    s
+}
+
+/// The launch recorded in the unit's drop-in, if there is one.
+pub fn current(unit: &str) -> Option<Launch> {
+    let text = std::fs::read_to_string(dropin_path(unit)).ok()?;
+    let line = text.lines().find_map(|l| l.strip_prefix(MARK))?;
+    Launch::from_json(&serde_json::from_str(line).ok()?)
+}
+
+impl Launch {
+    /// From the `launch` object of `status --json` (or the drop-in's record of it).
+    pub fn from_json(v: &Value) -> Option<Launch> {
+        v.as_object()?;
+        let opt = |k: &str| v[k].as_str().map(String::from);
+        Some(Launch {
+            profile: opt("profile"),
+            args: v["args"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            memory_max: opt("memory_max"),
+            memory_swap_max: opt("memory_swap_max"),
+        })
+    }
+}
+
+/// Put the unit's drop-in in the state `want` asks for. Returns true when it changed (systemd was reloaded).
+pub fn apply(cfg: &Config, unit: &str, want: Option<&Launch>) -> bool {
+    let path = dropin_path(unit);
+    let have = std::fs::read_to_string(&path).ok();
+    let new = want.map(|l| render(cfg, l));
+    if have == new {
+        return false;
+    }
+    match &new {
+        Some(body) => {
+            if let Some(dir) = path.parent()
+                && let Err(e) = std::fs::create_dir_all(dir)
+            {
+                die(&format!("cannot create {}: {e}", dir.display()), 1);
+            }
+            if let Err(e) = std::fs::write(&path, body) {
+                die(&format!("cannot write {}: {e}", path.display()), 1);
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(&path);
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::remove_dir(dir); // only when empty
+            }
+        }
+    }
+    if std::env::var_os("LOCAL_AI_SKIP_RELOAD").is_none() {
+        let r = system::run(&["systemctl", "--user", "daemon-reload"], None);
+        if r.code != 0 {
+            die(
+                &format!(
+                    "systemctl --user daemon-reload failed: {}",
+                    text::strip(&r.stdout)
+                ),
+                1,
+            );
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoting_follows_systemd_syntax() {
+        assert_eq!(systemd_quote("--cache-ram"), "\"--cache-ram\"");
+        assert_eq!(systemd_quote("/a b/c"), "\"/a b/c\"");
+        assert_eq!(systemd_quote("50%"), "\"50%%\"");
+        assert_eq!(systemd_quote("$HOME"), "\"$$HOME\"");
+        assert_eq!(systemd_quote("a\"b\\c"), "\"a\\\"b\\\\c\"");
+    }
+
+    #[test]
+    fn describe_names_profile_args_and_cap() {
+        let l = Launch {
+            profile: Some("lowram".into()),
+            args: vec!["--cache-ram".into(), "18".into(), "24".into()],
+            memory_max: Some("48G".into()),
+            memory_swap_max: None,
+        };
+        assert_eq!(
+            l.describe(),
+            "profile lowram: --cache-ram 18 24 (RAM cap 48G)"
+        );
+        let l = Launch {
+            profile: None,
+            args: vec!["--input-directory".into(), "/w/in put".into()],
+            memory_max: None,
+            memory_swap_max: None,
+        };
+        assert_eq!(l.describe(), "args: --input-directory '/w/in put'");
+    }
+}

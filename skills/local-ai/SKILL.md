@@ -26,6 +26,38 @@ description: Start, stop, switch and inspect the local AI services on this machi
   add `--force` on your own: report the refusal to the user. `local-ai status --json` shows `memory` (RAM available,
   `local-ai run` scopes, LLMs outside the service) and the service's RAM against its cap.
 
+## Model tests: run everything through local-ai
+
+A test of a new model (a venv script, a server, ComfyUI with its own flags) runs through `local-ai`, never by hand,
+so the user sees it in `local-ai status` and `local-ai down` gives the GPU back.
+
+```
+local-ai status --json > before.json        # 1. the state to restore
+# 2a. a Python/venv script or server on the GPU:
+local-ai run --gpu --name kandinsky --stats logs/sr.json -- .venv/bin/python sr.py ...
+# 2b. ComfyUI with the test's flags, dirs and extra models (absolute paths):
+local-ai up comfy --profile lowram -- --input-directory "$PWD/input" --output-directory "$PWD/raw" \
+  --extra-model-paths-config "$PWD/extra_model_paths.yaml"
+local-ai restore before.json                # 3. back to what you found
+```
+
+- `run --gpu` waits for the GPU lock (`[gpu] lock`; a script that already holds it with `exec 9>LOCK; flock 9` is
+  recognised), stops the LLM and ComfyUI services first, then checks RAM. Its scope conflicts with both services:
+  `up llm|comfy` or `down` stop it. It refuses (exit 1) when a ComfyUI or llama-server started by hand holds a
+  service port, which may be another test's render: wait for it; `--force` stops it.
+- Every `run` has a watchdog (stops the command when MemAvailable < 8 GiB or swap grows > 2 GiB; `[run]` in the
+  config) and ends with one line of peaks: card and job VRAM, the scope's RAM, lowest MemAvailable, swap growth.
+  `--stats FILE` writes them as JSON. Do not write your own memory watcher or nvidia-smi sampler.
+- `--memory-max 48G` (and `--memory-swap-max`) give one run its own RAM cap instead of the LLM's 38G.
+- `up comfy --profile NAME` takes `[comfy.profiles.NAME]` (args, memory_max) from the config; arguments after `--`
+  are appended. It is the same unit, so it is "managed" in `status` (`services.comfy.launch` shows the profile and
+  args) and the LLM still stops it. `up comfy` without flags, `down comfy` and a reboot go back to the default.
+  `--port` and `--listen` can't change.
+- A custom node pack or weights stored in the test's folder: list them in an `extra_model_paths.yaml`
+  (`custom_nodes:` and model folders work there) instead of cloning or linking into the ComfyUI install.
+- `status --json` shows each GPU job in `memory.runs` (name, gpu, pids, vram_mib, elapsed_s) and the lock holder
+  in `gpu_lock`.
+
 ## Typical flows
 
 ```
@@ -38,6 +70,7 @@ local-ai test --json                    # end-to-end check of whatever is runnin
 local-ai monitor --watch                # NDJSON: state changes, model loads, each finished request
 local-ai down                           # free the GPU
 local-ai run -- llama-server -m M.gguf --port 8099   # a model by hand, capped (local-ai-bench does it for you)
+local-ai restore before.json            # back to a saved `status --json`
 ```
 
 If a command fails, `local-ai logs <service>` shows why; report the error line instead of retrying blindly.
