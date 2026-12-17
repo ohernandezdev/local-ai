@@ -129,9 +129,11 @@ local-ai restore before.json
 ```
 
 **`run --gpu`** makes the command a GPU job. It waits for the `[gpu] lock` file (the `flock` the tests already
-use; a script that holds it itself is recognised and not deadlocked), stops the LLM and ComfyUI services, then
+use; a script that holds it itself is recognised, and a job whose own script takes it makes local-ai let go instead
+of deadlocking), stops the LLM and ComfyUI services, then
 runs the memory guard, so a ComfyUI holding 23 GB no longer makes it refuse. Its scope has `Conflicts=` on both
-units: `up llm` or `up comfy` stops it, as they stop each other, and `down` (gpu/all) stops it too. A llama-server
+units: `up llm` or `up comfy` stops it (before their memory guard runs), as they stop each other, and `down`
+(gpu/all) stops it too. A llama-server
 or ComfyUI started by hand on a service port may be another test's render: the job refuses (exit 1) instead of
 killing it, unless `--force`. `--name NAME` names the scope `local-ai-run-NAME.scope`.
 

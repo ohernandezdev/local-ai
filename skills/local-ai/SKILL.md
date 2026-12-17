@@ -42,7 +42,7 @@ local-ai restore before.json                # 3. back to what you found
 ```
 
 - `run --gpu` waits for the GPU lock (`[gpu] lock`; a script that already holds it with `exec 9>LOCK; flock 9` is
-  recognised), stops the LLM and ComfyUI services first, then checks RAM. Its scope conflicts with both services:
+  recognised, and a job script that takes it itself makes local-ai let go), stops the LLM and ComfyUI services first, then checks RAM. Its scope conflicts with both services:
   `up llm|comfy` or `down` stop it. It refuses (exit 1) when a ComfyUI or llama-server started by hand holds a
   service port, which may be another test's render: wait for it; `--force` stops it.
 - Every `run` has a watchdog (stops the command when MemAvailable < 8 GiB or swap grows > 2 GiB; `[run]` in the
