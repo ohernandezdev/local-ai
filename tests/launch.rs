@@ -440,8 +440,17 @@ fn a_gpu_job_frees_the_gpu_shows_in_status_and_up_stops_it() {
         "{}",
         r.stderr
     );
-    // `up comfy` takes the GPU back: the job's scope conflicts with the unit
+    // the job holds the GPU lock: `up comfy` refuses to take the GPU from it, `--force` does
     let up = w.cli(&["up", "comfy"]);
+    assert_eq!(up.code, 1, "{}", up.all());
+    assert!(
+        up.stderr.contains(
+            "GPU job local-ai-run-t-job.scope is running and another session holds the GPU lock"
+        ),
+        "{}",
+        up.stderr
+    );
+    let up = w.cli(&["up", "comfy", "--force"]);
     assert_eq!(up.code, 0, "{}", up.all());
     assert!(
         up.stdout
@@ -720,7 +729,8 @@ fn up_llm_stops_a_gpu_job_before_the_memory_guard() {
         return;
     }
     let w = world();
-    let config = w.config("");
+    // no [gpu] lock: no session owns the job, so `up llm` takes the GPU back
+    let config = without_lock(&w, "");
     // a GPU job that is a llama-server: the guard would call it "another LLM" if it were still running
     let link = w.tmp.join("llama-server");
     std::os::unix::fs::symlink(test_exe(), &link).unwrap();

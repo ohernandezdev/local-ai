@@ -297,40 +297,54 @@ fn gpu_jobs(cfg: &Config) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Refuse (exit 1) to stop or restart a ComfyUI that runs a test's launch while another session holds the GPU lock:
-/// it is that test's render. `want`: the launch the caller asks ComfyUI to run (the same one changes nothing).
+/// Refuse (exit 1, `--force` overrides) to take the GPU from another session's work while that session holds the
+/// GPU lock: a ComfyUI running a test's launch (`want`: the launch the caller asks for; the same one is no change,
+/// None always is), or a GPU job. Without a `[gpu] lock` there are no sessions to tell apart, so nothing is refused.
 fn guard_test_comfy(cfg: &Config, want: Option<&Launch>, force: bool, action: &str) {
-    let svc = cfg.svc("comfy");
-    if force || !svc.has_unit() || system::unit_active(svc) != Some(true) {
+    if force {
         return;
     }
-    let Some(was) = comfy::current(svc.unit_arg()) else {
+    let Some(lock) = &cfg.gpu_lock else {
         return;
     };
-    if Some(&was) == want {
+    let svc = cfg.svc("comfy");
+    let test_comfy = if svc.has_unit() && system::unit_active(svc) == Some(true) {
+        comfy::current(svc.unit_arg()).filter(|was| Some(was) != want)
+    } else {
+        None
+    };
+    let jobs = gpu_jobs(cfg);
+    if (test_comfy.is_none() && jobs.is_empty())
+        || !job::lock_held(lock)
+        || job::held_by_caller(lock)
+    {
         return;
     }
-    if let Some(lock) = &cfg.gpu_lock
-        && job::lock_held(lock)
-        && !job::held_by_caller(lock)
-    {
-        die(
-            &format!(
-                "comfy runs a test's launch ({}) and another session holds the GPU lock {}: {action} would kill \
-                 that test's work. Wait for the lock, or pass --force",
-                was.describe(),
-                lock.display()
-            ),
-            1,
-        );
-    }
+    let what = match &test_comfy {
+        Some(l) => format!("comfy runs a test's launch ({})", l.describe()),
+        None => format!(
+            "GPU job {} is running",
+            jobs.iter()
+                .map(|(u, _)| u.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    die(
+        &format!(
+            "{what} and another session holds the GPU lock {}: {action} would kill that work. Wait for the lock, \
+             or pass --force",
+            lock.display()
+        ),
+        1,
+    );
 }
 
 fn cmd_up(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launch>) {
     // before anything is stopped: starting the LLM or another ComfyUI launch ends a test's ComfyUI
     for name in expand(cfg, target, "llm") {
         match name.as_str() {
-            "comfy" => guard_test_comfy(cfg, launch, force, "restarting it"),
+            "comfy" => guard_test_comfy(cfg, launch, force, "starting comfy"),
             "llm" => guard_test_comfy(cfg, None, force, "starting the LLM"),
             _ => {}
         }
@@ -557,7 +571,7 @@ fn cmd_down(cfg: &Config, target: Option<&str>, force: bool) {
 fn cmd_restart(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launch>) {
     let t = Some(target.filter(|t| !t.is_empty()).unwrap_or("llm"));
     if expand(cfg, t, "llm").iter().any(|n| n == "comfy") {
-        guard_test_comfy(cfg, launch, force, "restarting it");
+        guard_test_comfy(cfg, None, force, "restarting comfy"); // a restart stops even the same launch
     }
     if expand(cfg, t, "llm").iter().any(|n| n == "llm") {
         guard_test_comfy(cfg, None, force, "starting the LLM");
@@ -1690,6 +1704,10 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     let elapsed = system::monotonic() - t0;
     let peaks = watch.finish();
     let scope = format!("{unit}.scope");
+    if gpu && peaks.watchdog.is_none() {
+        // a GPU job ends with its command: a server it left in the background would hold the GPU with no owner
+        run(&["systemctl", "--user", "stop", &scope], None);
+    }
     if peaks.watchdog.is_some() {
         // the main process is gone; children that ignore SIGTERM are not: SIGKILL what is left of the scope
         let t1 = system::monotonic();
@@ -1728,6 +1746,12 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     let code = match st.code() {
         Some(c) => c,
         None => 128 + st.signal().unwrap_or(0),
+    };
+    // a command that exits 0 on SIGTERM still did not finish its work
+    let code = if peaks.watchdog.is_some() && code == 0 {
+        143
+    } else {
+        code
     };
     eprintln!("{}", job::summary(&prog, code, elapsed, &peaks));
     if let Some(path) = stats {

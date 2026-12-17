@@ -603,7 +603,11 @@ impl Watch {
 /// The line `run` prints when the command ends.
 pub fn summary(prog: &str, code: i32, elapsed: f64, p: &Peaks) -> String {
     let mut parts = vec![format!(
-        "{prog} ended (exit {code}) after {}",
+        "{prog} {} (exit {code}) after {}",
+        match &p.watchdog {
+            Some(w) => format!("stopped by the watchdog: {w}"),
+            None => "ended".to_string(),
+        },
         fmt_secs(elapsed)
     )];
     if let Some(v) = p.vram_card_mib {

@@ -134,7 +134,11 @@ of deadlocking, with a warning: an outside script queued on the same lock may th
 the lock it runs under), stops the LLM and ComfyUI services, then
 runs the memory guard, so a ComfyUI holding 23 GB no longer makes it refuse. Its scope has `Conflicts=` on both
 units: `up llm` or `up comfy` stops it (before their memory guard runs), as they stop each other, and `down`
-(gpu/all) stops it too. A llama-server
+(gpu/all) stops it too. While the job's session holds the `[gpu] lock`, `up`, `restart` and `load` from another
+session refuse (exit 1) to take the GPU from it, and from a ComfyUI running a test's launch; `--force` overrides and
+`down` always stops. Without a lock there are no sessions to tell apart, so nothing is refused. The scope is stopped
+when the command ends: a server it left in the background would hold the GPU with nobody owning it. A command
+stopped by the watchdog never exits 0. A llama-server
 or ComfyUI started by hand on a service port may be another test's render: the job refuses (exit 1) instead of
 killing it, unless `--force`. `--name NAME` names the scope `local-ai-run-NAME.scope`. A GPU job is marked with
 the service ports it shares the GPU with, so another setup (a test config with its own ports) never stops it.

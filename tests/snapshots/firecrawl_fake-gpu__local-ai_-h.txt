@@ -36,7 +36,8 @@ COMMANDS
                     scope with the same RAM cap as the service: past memory_max only that command is killed, never
                     the desktop. It ends with a line of peaks: VRAM (card and job), RAM, lowest MemAvailable, swap.
       --gpu         the job owns the GPU: waits for the [gpu] lock (or a running GPU job), stops llm/comfy first
-                    (then checks RAM), has the watchdog; `up llm|comfy` and `down` stop it, status shows its VRAM
+                    (then checks RAM), has the watchdog; `down` stops it, and so does `up llm|comfy` unless its
+                    session holds the [gpu] lock; status shows its VRAM
       --watchdog    stop the command when MemAvailable or swap growth cross the [run] limits (on with --gpu)
       --name NAME   scope local-ai-run-NAME.scope, shown by name in status
       --memory-max SIZE / --memory-swap-max SIZE   this run's cap instead of [llm] memory_max

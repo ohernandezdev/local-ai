@@ -151,6 +151,16 @@ pub fn resolve(cfg: &Config, profile: Option<&str>, extra: &[String]) -> Option<
             2,
         );
     }
+    if let Some(p) = relative_path(&l.args) {
+        die(
+            &format!(
+                "[comfy.profiles.{}] '{p}' is a relative path, but ComfyUI does not run in your directory: give an \
+                 absolute path",
+                l.profile.as_deref().unwrap_or("")
+            ),
+            2,
+        );
+    }
     l.args.extend(extra.iter().cloned());
     if let Err(e) = check_args(&l.args) {
         die(&e, 2);
