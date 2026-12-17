@@ -156,10 +156,13 @@ instead of `run --gpu`.
 **`run --comfy`** is a GPU job whose engine is the ComfyUI service, for a render script that is only a client of
 ComfyUI (an H3 render, a test's workflow): `run --gpu` would stop the ComfyUI it talks to. It waits for the lock like
 `--gpu`, stops only the LLM, starts ComfyUI with `--profile NAME` (the same launch does not restart it; without
-`--profile` it takes ComfyUI as it runs, or the default command when it is down), then runs the command. Its scope
+`--profile` it keeps the launch ComfyUI runs with only when the caller holds the `[gpu] lock`, i.e. set it itself
+under that lock, else the default command: a launch left by an earlier job is not this one's), then runs the command.
+The memory guard counts a ComfyUI it keeps as in use, and a program that is not ComfyUI on ComfyUI's port makes it
+refuse before the LLM is stopped. Its scope
 conflicts with the LLM unit only. `status` lists it with `"comfy": true`, ComfyUI's pids in `comfy_pids` and
 ComfyUI's VRAM in `vram_mib`; the peaks count ComfyUI's VRAM and RAM; the watchdog stops ComfyUI too, since the
-memory is ComfyUI's. ComfyUI stays up after the job with its launch (its cache serves the next render); `up llm`,
+memory is ComfyUI's, and ComfyUI (and its launch) is gone before the lock is released. ComfyUI stays up after the job with its launch (its cache serves the next render); `up llm`,
 `restore` or `down` take the GPU back. A test that also needs its own ComfyUI dirs holds the lock across both steps:
 `flock LOCK bash -c 'local-ai up comfy --profile lowram -- --input-directory ... && local-ai run --comfy --name t -- python render.py'`.
 

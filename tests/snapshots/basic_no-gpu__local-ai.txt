@@ -40,8 +40,9 @@ COMMANDS
                     (then checks RAM), has the watchdog; `down` stops it, and so does `up llm|comfy` unless its
                     session holds the [gpu] lock; status shows its VRAM
       --comfy       a GPU job that renders through ComfyUI (its command is a client: H3, a test's workflow): as
-                    --gpu, but it stops only the LLM and starts ComfyUI (with --profile NAME; without it, ComfyUI as
-                    it runs, or the default). Status shows it with ComfyUI's VRAM; the watchdog stops ComfyUI too;
+                    --gpu, but it stops only the LLM and starts ComfyUI (with --profile NAME; without it, the launch
+                    set under the [gpu] lock you hold, else the default). Status shows it with ComfyUI's VRAM; the
+                    watchdog stops ComfyUI too;
                     ComfyUI stays up after the job (`local-ai up` / `restore` take the GPU back)
       --watchdog    stop the command when MemAvailable or swap growth cross the [run] limits (on with --gpu)
       --name NAME   scope local-ai-run-NAME.scope, shown by name in status

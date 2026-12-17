@@ -386,8 +386,11 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launc
                 );
             }
         } else {
+            // a ComfyUI job (`run --comfy`) does not conflict with the ComfyUI unit: it may pick its own launch
             if let Some(own) = job::own_scope()
-                && text::truthy(&job::scope_extra(cfg, &own, None)["gpu"])
+                && let extra = job::scope_extra(cfg, &own, None)
+                && text::truthy(&extra["gpu"])
+                && !(name == "comfy" && text::truthy(&extra["comfy"]))
             {
                 die(
                     &format!(
@@ -1632,25 +1635,56 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     let job_label = name.clone().unwrap_or_else(|| prog.clone());
     // The lock first (never stop a service while someone else's job holds the GPU), then free the GPU, then check RAM:
     // a ComfyUI that holds 23 GB must be gone before MemAvailable is measured.
+    // before this process takes the lock itself
+    let caller_holds_lock = cfg
+        .gpu_lock
+        .as_ref()
+        .is_some_and(|l| job::held_by_caller(l));
     let lock = if gpu {
         job::acquire_gpu_lock(cfg)
     } else {
         None
     };
     name_free();
+    // A ComfyUI job's launch: its --profile; without one, the launch ComfyUI runs with only when the caller holds the
+    // [gpu] lock (it set that launch itself, `flock LOCK sh -c 'up comfy ... && run --comfy ...'`), else the default
+    // command: a launch left by an earlier job or test is not this job's.
+    let comfy_want: Option<Launch> = if !comfy_job {
+        None
+    } else if profile.is_some() {
+        comfy_launch.clone()
+    } else if caller_holds_lock && system::unit_active(cfg.svc("comfy")) == Some(true) {
+        comfy::current(cfg.svc("comfy").unit_arg())
+    } else {
+        None
+    };
     // The guard runs before anything is stopped, so a refusal costs nothing: the services --gpu is about to stop
-    // count as gone (their processes are left out, their memory as freed).
+    // count as gone (their processes are left out, their memory as freed). A ComfyUI job keeps a ComfyUI that already
+    // runs as asked: its memory is not freed.
     let stopping: Vec<String> = if gpu {
         ["llm", "comfy"]
             .iter()
             .map(|o| cfg.svc(o))
             .filter(|svc| svc.has_unit() && system::unit_active(svc) == Some(true))
+            .filter(|svc| {
+                !(comfy_job && svc.name == "comfy" && comfy::current(svc.unit_arg()) == comfy_want)
+            })
             .map(|svc| svc.unit.clone())
             .collect()
     } else {
         vec![]
     };
     let strays = if gpu { gpu_strays(cfg, force) } else { vec![] };
+    if comfy_job && !force {
+        // a program that is not ComfyUI on ComfyUI's port: `up comfy` would refuse, so refuse now, before the LLM
+        // is stopped
+        let csvc = cfg.svc("comfy");
+        if let Some(s) = system::stray(cfg, csvc)
+            && !may_stop(&s, false)
+        {
+            die(&system::foreign_msg(csvc, &s), 1);
+        }
+    }
     memory::guard_capped(
         cfg,
         &format!("run {prog}"),
@@ -1665,17 +1699,8 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     }
     let engine = if comfy_job {
         let csvc = cfg.svc("comfy");
-        // without --profile the job takes ComfyUI as it runs (a launch the caller set with `up comfy ... -- ARGS`
-        // under the same lock); down, it starts with the default command
-        let launch = if profile.is_some() {
-            comfy_launch.clone()
-        } else if system::unit_active(csvc) == Some(true) {
-            comfy::current(csvc.unit_arg())
-        } else {
-            None
-        };
         crate::out::TO_STDERR.store(true, Ordering::SeqCst);
-        cmd_up(cfg, Some("comfy"), force, launch.as_ref());
+        cmd_up(cfg, Some("comfy"), force, comfy_want.as_ref());
         crate::out::TO_STDERR.store(false, Ordering::SeqCst);
         job::unit_cgroup(csvc.unit_arg()).map(|cg| (csvc.unit_arg().to_string(), cg))
     } else {
@@ -1817,6 +1842,12 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
             &["systemctl", "--user", "kill", "--signal=SIGKILL", &scope],
             None,
         );
+    }
+    if comfy_job && peaks.watchdog.is_some() {
+        // the memory was ComfyUI's: it must be gone (and its launch with it) before the lock is
+        let csvc = cfg.svc("comfy");
+        run(&["systemctl", "--user", "stop", csvc.unit_arg()], None);
+        comfy::apply(cfg, csvc.unit_arg(), None);
     }
     drop(lock); // the job and what it left behind are gone: the GPU lock goes now
     let result = run(

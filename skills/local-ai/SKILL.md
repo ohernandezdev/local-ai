@@ -47,8 +47,8 @@ local-ai restore before.json                # 3. back to what you found
 - Never start ComfyUI by hand (`~/tools/bin/comfyui`, `main.py`) and never render against a bare `up comfy` from a
   loose shell: a render that is not a `run --comfy` job is invisible in `status` and in Omar's bar.
 - `run --comfy` is a GPU job whose engine is the ComfyUI service: it waits for the GPU lock, stops the LLM, starts
-  ComfyUI with `--profile` (same launch: no restart; without `--profile` it keeps the launch ComfyUI runs with, or
-  starts the default), then runs the client. `status --json` shows it in `memory.runs` with `"comfy": true` and
+  ComfyUI with `--profile` (same launch: no restart; without `--profile` it keeps the launch ComfyUI runs with only
+  when your shell holds the GPU lock, as in 2c, else it starts the default), then runs the client. `status --json` shows it in `memory.runs` with `"comfy": true` and
   ComfyUI's VRAM; the watchdog stops ComfyUI too. ComfyUI stays up after the job (cached weights for the next
   render); `local-ai restore before.json` takes the GPU back. Inside it, never `up comfy` (refused).
 
