@@ -366,6 +366,7 @@ pub fn guard(cfg: &Config, action: &str, force: bool, service_models: bool, skip
         service_models,
         skip,
         (&cfg.memory_max, &cfg.memory_swap_max),
+        &[],
     );
 }
 
@@ -377,6 +378,7 @@ pub fn guard_capped(
     service_models: bool,
     skip: Option<i64>,
     (memory_max, memory_swap_max): (&str, &str),
+    stopping: &[String],
 ) {
     let mut problems = Vec::new();
     let others: Vec<Value> = llm_processes(cfg)
@@ -384,6 +386,9 @@ pub fn guard_capped(
         .filter(|p| {
             (!text::truthy(&p["in_service"]) || (service_models && text::truthy(&p["holds_model"])))
                 && !skip.is_some_and(|s| s != 0 && descends_from(p["pid"].as_i64().unwrap_or(0), s))
+                && !stopping
+                    .iter()
+                    .any(|u| p["unit"].as_str() == Some(u.as_str()))
         })
         .collect();
     if !others.is_empty() {
@@ -415,7 +420,12 @@ pub fn guard_capped(
     }
     if cfg.min_available_gb > 0.0 {
         let mem = system_memory();
-        let avail = mem["available_bytes"].as_f64().unwrap_or(0.0);
+        // units about to be stopped (GPU jobs before `up`) give their RAM back
+        let freed: f64 = stopping
+            .iter()
+            .filter_map(|u| unit_memory(u)["current_bytes"].as_f64())
+            .sum();
+        let avail = mem["available_bytes"].as_f64().unwrap_or(0.0) + freed;
         if avail < cfg.min_available_gb * GIB {
             let mut lines = vec![format!(
                 "only {} of RAM available (MemAvailable, of {} total), below min_available_gb = {} GiB. Top RAM users:",

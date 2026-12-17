@@ -163,8 +163,9 @@ args = ["--disable-pinned-memory", "--cache-ram", "18", "24"]
 
 **`status`** shows the GPU lock (`gpu_lock`: held, holders) and each run scope with its name, whether it owns the
 GPU, its PIDs, VRAM and elapsed time. **`restore FILE`** puts llm, comfy (with the launch it had) and firecrawl back
-as a saved `status --json` had them, reloading a model the LLM had loaded; it only stops or starts services local-ai
-manages and says so for the rest.
+as a saved `status --json` had them, with the model the LLM had loaded (or none); it only stops or starts services
+local-ai manages and says so for the rest. While the GPU is someone else's (their GPU lock, a GPU job, or a ComfyUI
+or llama-server started by hand) it leaves llm and comfy as they are, says why and exits 1: run it again later.
 
 ## For agents
 

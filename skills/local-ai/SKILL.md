@@ -56,7 +56,9 @@ local-ai restore before.json                # 3. back to what you found
 - A custom node pack or weights stored in the test's folder: list them in an `extra_model_paths.yaml`
   (`custom_nodes:` and model folders work there) instead of cloning or linking into the ComfyUI install.
 - `status --json` shows each GPU job in `memory.runs` (name, gpu, pids, vram_mib, elapsed_s) and the lock holder
-  in `gpu_lock`.
+  in `gpu_lock` (holders, waiting).
+- `restore` leaves llm and comfy alone, and exits 1, while the GPU is someone else's (their lock, a GPU job, a
+  ComfyUI started by hand): run it again when they are done; never `--force` your way over another test.
 
 ## Typical flows
 

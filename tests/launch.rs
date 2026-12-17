@@ -436,8 +436,7 @@ fn a_gpu_job_frees_the_gpu_shows_in_status_and_up_stops_it() {
     let r = w.cli(&["run", "--name", "t-job", "--", "true"]);
     assert_eq!(r.code, 1);
     assert!(
-        r.stderr
-            .contains("local-ai-run-t-job.scope is already running"),
+        r.stderr.contains("local-ai-run-t-job.scope is active"),
         "{}",
         r.stderr
     );
@@ -1049,4 +1048,123 @@ fn restore_brings_back_the_saved_launch_and_stops_what_was_down() {
         r.stderr
     );
     assert!(!dropin().exists());
+}
+
+#[test]
+fn restore_leaves_the_gpu_alone_while_it_is_someone_elses() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = w.config("");
+    assert_eq!(w.cli(&["up", "comfy"]).code, 0);
+    let saved = w
+        .tmp
+        .write("before.json", &w.cli(&["status", "--json"]).stdout);
+    assert_eq!(w.cli(&["down", "comfy"]).code, 0);
+    // another test holds the GPU lock: restore does not start comfy over its work
+    let lock = w.tmp.join("gpu.lock");
+    let mut holder = {
+        use std::os::unix::process::CommandExt;
+        Command::new("flock")
+            .args([lock.to_str().unwrap(), "sleep", "30"])
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    let r = cli(&config, &["restore", saved.to_str().unwrap()], &[]);
+    // flock and its sleep (which inherited the locked descriptor) both go
+    unsafe { libc::killpg(holder.id() as i32, libc::SIGKILL) };
+    let _ = holder.wait();
+    assert_eq!(r.code, 1, "{}", r.all());
+    assert!(
+        r.stdout
+            .contains("llm, comfy: left as they are: the GPU lock"),
+        "{}",
+        r.stdout
+    );
+    assert!(!active(COMFY));
+    // a GPU job is running: same
+    let marker = w.tmp.join("job-ran");
+    let job = spawn_cli(
+        &config,
+        &[
+            "run",
+            "--gpu",
+            "--name",
+            "t-busy",
+            "--",
+            "sh",
+            "-c",
+            &format!("touch {}; sleep 60", marker.display()),
+        ],
+    );
+    wait_for("the job", || marker.exists());
+    let r = cli(&config, &["restore", saved.to_str().unwrap()], &[]);
+    assert_eq!(r.code, 1, "{}", r.all());
+    // the job's local-ai holds the lock, which is what restore reports
+    assert!(
+        r.stdout.contains(&format!(
+            "left as they are: the GPU lock {} is held by pid {}",
+            lock.display(),
+            job.id()
+        )),
+        "{}",
+        r.stdout
+    );
+    assert!(!active(COMFY));
+    assert_eq!(w.cli(&["down"]).code, 0);
+    assert_eq!(finish(job).code, 143);
+    // free again: restored
+    let r = cli(&config, &["restore", saved.to_str().unwrap()], &[]);
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(active(COMFY));
+}
+
+#[test]
+fn a_gpu_job_is_one_without_service_units_too() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let t = w.tmp.path().display();
+    let config = w.tmp.write(
+        "nounits.toml",
+        &format!(
+            "[llm]\nport = {LLM_PORT}\nunit = \"\"\nmin_available_gb = 0\nmemory_max = \"2G\"\nmemory_swap_max = \"0\"\n\
+             [comfy]\nport = {COMFY_PORT}\nunit = \"\"\nmodels_dir = \"{t}/models\"\n"
+        ),
+    );
+    let marker = w.tmp.join("job-ran");
+    let job = spawn_cli(
+        &config,
+        &[
+            "run",
+            "--gpu",
+            "--name",
+            "t-nounit",
+            "--",
+            "sh",
+            "-c",
+            &format!("touch {}; sleep 60", marker.display()),
+        ],
+    );
+    wait_for("the job", || marker.exists());
+    let s = json(&cli(&config, &["status", "--json"], &[]).stdout);
+    let r = s["memory"]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "t-nounit")
+        .cloned()
+        .unwrap();
+    assert_eq!(r["gpu"], true, "{r}");
+    let d = cli(&config, &["down"], &[]);
+    assert!(
+        d.stdout.contains("t-nounit: stopped GPU job"),
+        "{}",
+        d.all()
+    );
+    assert_eq!(finish(job).code, 143);
 }

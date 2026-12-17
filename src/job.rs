@@ -12,21 +12,16 @@ use std::sync::{Arc, Mutex};
 
 // ---------- GPU lock ----------
 
-/// The flock() entries of a file in /proc/locks: the pid that took the lock (None when free) and the pids waiting.
-/// Lines look like "100: FLOCK  ADVISORY  WRITE 4242 103:07:5261 0 EOF"; waiters "100: -> FLOCK ...".
-fn lock_entries(path: &Path) -> (Option<i64>, Vec<i64>) {
+/// The flock() entries of a file in /proc/locks: whether someone holds it, and the pids waiting for it.
+/// Lines look like "100: FLOCK  ADVISORY  WRITE 4242 103:07:5261 0 EOF"; waiters "100: -> FLOCK ...". Matched by
+/// inode only: the device /proc/locks prints is the superblock's, which is not stat's st_dev on btrfs subvolumes.
+fn lock_entries(path: &Path) -> (bool, Vec<i64>) {
     use std::os::unix::fs::MetadataExt;
     let Ok(m) = std::fs::metadata(path) else {
-        return (None, vec![]);
+        return (false, vec![]);
     };
-    let dev = m.dev();
-    let id = format!(
-        "{:02x}:{:02x}:{}",
-        libc::major(dev),
-        libc::minor(dev),
-        m.ino()
-    );
-    let (mut holder, mut waiters) = (None, Vec::new());
+    let ino = m.ino().to_string();
+    let (mut held, mut waiters) = (false, Vec::new());
     for l in std::fs::read_to_string("/proc/locks")
         .unwrap_or_default()
         .lines()
@@ -34,81 +29,74 @@ fn lock_entries(path: &Path) -> (Option<i64>, Vec<i64>) {
         let f: Vec<&str> = l.split_whitespace().collect();
         let waiting = f.get(1) == Some(&"->");
         let f = if waiting { &f[1..] } else { &f[..] };
-        if f.get(1) != Some(&"FLOCK") || f.get(5) != Some(&id.as_str()) {
+        if f.get(1) != Some(&"FLOCK")
+            || f.get(5).and_then(|d| d.rsplit(':').next()) != Some(ino.as_str())
+        {
             continue;
         }
-        let pid = f.get(4).and_then(|p| p.parse::<i64>().ok());
-        match (waiting, pid) {
-            (true, Some(p)) => waiters.push(p),
-            (false, Some(p)) => holder = Some(p),
-            _ => {}
+        if waiting {
+            waiters.extend(f.get(4).and_then(|p| p.parse::<i64>().ok()));
+        } else {
+            held = true;
         }
     }
-    (holder, waiters)
+    (held, waiters)
 }
 
 /// True when the file is flock()ed by anyone.
 pub fn lock_held(path: &Path) -> bool {
-    lock_entries(path).0.is_some()
+    lock_entries(path).0
 }
 
-fn alive(pid: i64) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
-}
-
-/// Who holds the lock. /proc/locks names the process that called flock(); with `exec 9>LOCK; flock 9` that flock(1)
-/// process is gone and the lock lives on in the shell's descriptor, so the holders are then the processes that have
-/// the file open, minus the waiters and their parents (a script blocked in `flock 9` has it open too), keeping only
-/// the top of each tree (not every child that inherited the descriptor).
-pub fn lock_holders(path: &Path) -> Vec<Value> {
-    let (Some(locker), waiters) = lock_entries(path) else {
+/// The descriptors of `pid` open on `target`, each with whether its open file description holds a flock():
+/// /proc/<pid>/fdinfo/<fd> has a "lock:" line for a lock that description holds (a waiter's says "->").
+fn fds_on(pid: &str, target: &Path) -> Vec<(i32, bool)> {
+    let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
         return vec![];
     };
+    rd.flatten()
+        .filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|l| l == target))
+        .filter_map(|fd| {
+            let n: i32 = fd.file_name().to_string_lossy().parse().ok()?;
+            let info =
+                std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{n}")).unwrap_or_default();
+            let holds = info
+                .lines()
+                .any(|l| l.starts_with("lock:") && l.contains("FLOCK") && !l.contains("->"));
+            Some((n, holds))
+        })
+        .collect()
+}
+
+fn holds(pid: &str, target: &Path) -> bool {
+    fds_on(pid, target).iter().any(|(_, h)| *h)
+}
+
+/// Who holds the lock: the processes whose descriptor holds it (from fdinfo, so a script that only opened the file
+/// or waits in `flock 9` is not one), keeping only the top of each tree (a shell, not every child that inherited
+/// its descriptor). Empty when the holder is not visible (another user).
+pub fn lock_holders(path: &Path) -> Vec<Value> {
     let Ok(target) = std::fs::canonicalize(path) else {
         return vec![];
     };
-    let describe = |p: i64| {
-        let argv = system::proc_argv(&p.to_string()).unwrap_or_default();
-        json!({"pid": p, "cmd": text::head(&argv.join(" "), 120)})
-    };
-    if alive(locker) && has_open(locker, &target) {
-        return vec![describe(locker)];
-    }
-    let mut excluded: Vec<i64> = Vec::new();
-    for w in &waiters {
-        let mut p = *w;
-        for _ in 0..64 {
-            if p <= 1 {
-                break;
-            }
-            excluded.push(p);
-            p = ppid(p);
-        }
-    }
     let mut pids: Vec<i64> = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/proc") {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            let Ok(pid) = name.parse::<i64>() else {
-                continue;
-            };
-            if !excluded.contains(&pid) && has_open(pid, &target) {
+            if let Ok(pid) = name.parse::<i64>()
+                && holds(&name, &target)
+            {
                 pids.push(pid);
             }
         }
     }
     pids.iter()
         .filter(|p| !pids.contains(&ppid(**p)))
-        .map(|p| describe(*p))
+        .map(|p| {
+            let argv = system::proc_argv(&p.to_string()).unwrap_or_default();
+            json!({"pid": p, "cmd": text::head(&argv.join(" "), 120)})
+        })
         .collect()
-}
-
-fn has_open(pid: i64, target: &Path) -> bool {
-    let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return false;
-    };
-    rd.flatten()
-        .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|l| l == target))
 }
 
 fn ppid(pid: i64) -> i64 {
@@ -123,58 +111,24 @@ fn ppid(pid: i64) -> i64 {
 
 /// `status --json` → `gpu_lock`.
 pub fn lock_status(path: &Path) -> Value {
-    let (holder, waiters) = lock_entries(path);
-    let held = holder.is_some();
+    let (held, waiters) = lock_entries(path);
     json!({"path": path.display().to_string(), "held": held,
            "holders": if held { lock_holders(path) } else { vec![] }, "waiting": waiters.len()})
 }
 
-/// True when the caller already holds the lock: a script that ran `exec 9>LOCK; flock 9` and then calls
-/// `local-ai run --gpu`. When the descriptor was inherited, flock() on that same descriptor answers exactly while the
-/// lock is held (it succeeds for the description that holds it, and blocks for anyone else). When it was not (a
-/// Python harness with close_fds), an ancestor must be one of the holders `lock_holders` finds.
-fn held_by_caller(path: &Path) -> bool {
+/// True when the caller already holds the lock: a script that ran `exec 9>LOCK; flock 9` (or a harness that took it
+/// and started us with close_fds) and then calls `local-ai run --gpu`. This process or an ancestor must have a
+/// descriptor whose open file description holds the lock; merely having the file open does not count.
+pub fn held_by_caller(path: &Path) -> bool {
     let Ok(target) = std::fs::canonicalize(path) else {
         return false;
     };
-    if !lock_held(path) {
-        return false; // free: take it with our own descriptor (a probe on the caller's would keep it after we exit)
-    }
-    let mut inherited = false;
-    if let Ok(rd) = std::fs::read_dir("/proc/self/fd") {
-        for fd in rd.flatten() {
-            if std::fs::read_link(fd.path()).is_ok_and(|l| l == target)
-                && let Ok(n) = fd.file_name().to_string_lossy().parse::<i32>()
-            {
-                inherited = true;
-                // On a description that already holds the lock, flock() is a no-op and /proc/locks keeps the old
-                // locker pid. If it names us afterwards, the holder let go in between and the probe took the lock
-                // for the caller's descriptor: give it back.
-                let before = lock_entries(path).0;
-                if unsafe { libc::flock(n, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                    let me = Some(system::getpid() as i64);
-                    if lock_entries(path).0 == me && before != me {
-                        unsafe { libc::flock(n, libc::LOCK_UN) };
-                        return false;
-                    }
-                    return true;
-                }
-            }
-        }
-    }
-    if inherited {
-        return false; // our copy of the caller's descriptor would block: someone else holds it
-    }
-    let holders: Vec<i64> = lock_holders(path)
-        .iter()
-        .filter_map(|h| h["pid"].as_i64())
-        .collect();
-    let mut pid = ppid(system::getpid() as i64);
+    let mut pid = system::getpid() as i64;
     for _ in 0..64 {
         if pid <= 1 {
             return false;
         }
-        if holders.contains(&pid) {
+        if holds(&pid.to_string(), &target) {
             return true;
         }
         pid = ppid(pid);
@@ -246,6 +200,10 @@ pub fn acquire_gpu_lock(cfg: &Config) -> Option<std::fs::File> {
 }
 
 // ---------- run scopes in status ----------
+
+/// Description prefixes of `local-ai run` scopes: a GPU job's says so.
+pub const RUN_DESC: &str = "local-ai run: ";
+pub const GPU_DESC: &str = "local-ai run --gpu: ";
 
 /// `1h02m`, `3m07s`, `42s`.
 pub fn fmt_secs(s: f64) -> String {
@@ -320,6 +278,8 @@ pub fn scope_extra(cfg: &Config, unit: &str, gpu: Option<&Value>) -> Value {
             "ControlGroup",
             "-p",
             "ActiveEnterTimestampMonotonic",
+            "-p",
+            "Description",
         ],
         None,
     )
@@ -330,10 +290,11 @@ pub fn scope_extra(cfg: &Config, unit: &str, gpu: Option<&Value>) -> Value {
             .unwrap_or("")
             .to_string()
     };
-    let conflicts = get("Conflicts");
-    let owns_gpu = conflicts
-        .split_whitespace()
-        .any(|u| u == cfg.svc("llm").unit || u == cfg.svc("comfy").unit);
+    // marked in the description (works without service units); Conflicts= for jobs started before the marker
+    let owns_gpu = get("Description").starts_with(GPU_DESC)
+        || get("Conflicts")
+            .split_whitespace()
+            .any(|u| !u.is_empty() && (u == cfg.svc("llm").unit || u == cfg.svc("comfy").unit));
     let pids = cgroup_pids(&get("ControlGroup"));
     let since: f64 = get("ActiveEnterTimestampMonotonic").parse().unwrap_or(0.0);
     let elapsed = if since > 0.0 {
@@ -457,7 +418,8 @@ impl Watch {
                             p.ram_bytes = Some(p.ram_bytes.map_or(n, |m| m.max(n)));
                         }
                     }
-                    if !fired {
+                    // only once the job is in its scope: before that, `systemctl kill` has nothing to stop
+                    if !fired && cg.as_deref().is_some_and(in_scope) {
                         let why = if min_avail > 0.0 && (avail as f64) < min_avail * GIB {
                             Some(format!(
                                 "MemAvailable {:.1} GiB < watchdog_min_available_gb = {}",

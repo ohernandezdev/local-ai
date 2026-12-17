@@ -320,20 +320,25 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launc
             {
                 die(&system::foreign_msg(svc, s), 1);
             }
-            // GPU jobs (`run --gpu`) give the GPU back first, so the memory guard does not count them
-            for (unit, job) in gpu_jobs(cfg) {
-                crate::say!("{job}: stopping GPU job {unit} (shares the GPU with {name})");
-                run(&["systemctl", "--user", "stop", &unit], None);
-            }
+            // GPU jobs (`run --gpu`) give the GPU back. The guard leaves them out (their processes and RAM go away
+            // with them) and runs first, so a refusal does not cost a job.
+            let jobs = gpu_jobs(cfg);
             if name == "llm" && system::unit_active(svc) != Some(true) {
                 // a stray llama-server on the port is replaced, not a duplicate
-                memory::guard(
+                let units: Vec<String> = jobs.iter().map(|(u, _)| u.clone()).collect();
+                memory::guard_capped(
                     cfg,
                     "start the LLM service",
                     force,
                     false,
                     st.as_ref().map(pid_of),
+                    (&cfg.memory_max, &cfg.memory_swap_max),
+                    &units,
                 );
+            }
+            for (unit, job) in &jobs {
+                crate::say!("{job}: stopping GPU job {unit} (shares the GPU with {name})");
+                run(&["systemctl", "--user", "stop", unit], None);
             }
             if let Some(s) = &st {
                 crate::say!(
@@ -646,7 +651,13 @@ fn cmd_status(cfg: &Config, as_json: bool) {
             memory::fmt_mem(r, 16),
             show(&r["unit"]),
             text::head(
-                &text::skip(&show(&r["description"]), "local-ai run: ".len()),
+                &{
+                    let d = show(&r["description"]);
+                    d.strip_prefix(job::GPU_DESC)
+                        .or_else(|| d.strip_prefix(job::RUN_DESC))
+                        .unwrap_or(&d)
+                        .to_string()
+                },
                 70
             )
         ));
@@ -719,9 +730,16 @@ fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
         svcs.get(n)
             .is_some_and(|e| n == "firecrawl" || e["unit_active"] == json!(true))
     };
+    // The GPU services are left alone while the GPU is someone else's: their lock, a GPU job, or a ComfyUI or
+    // llama-server started by hand (maybe another test's render). Firecrawl is restored anyway.
+    let busy = gpu_busy_elsewhere(cfg);
+    if let Some(why) = &busy {
+        crate::say!("llm, comfy: left as they are: {why}. Run restore again when the GPU is free");
+    }
+    let skip = |n: &str| busy.is_some() && n != "firecrawl";
     // stop first: llm and comfy share the GPU
     for name in cfg.names() {
-        if svcs.get(&name).is_none() || was_up(&name) {
+        if svcs.get(&name).is_none() || was_up(&name) || skip(&name) {
             continue;
         }
         let svc = cfg.svc(&name);
@@ -738,7 +756,7 @@ fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
         }
     }
     for name in cfg.names() {
-        if !was_up(&name) {
+        if !was_up(&name) || skip(&name) {
             continue;
         }
         let e = &svcs[&name];
@@ -782,13 +800,58 @@ fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
             die(&format!("restore: {file}: services.comfy.launch: {err}"), 2);
         }
         cmd_up(cfg, Some(&name), force, launch.as_ref());
-        if name == "llm"
-            && let Some(m) = e["loaded_models"].as_array().and_then(|m| m.first())
-        {
-            cmd_load(cfg, Some(&show(m)), force)?;
+        if name == "llm" {
+            // the router holds one model: the one it had, or none
+            match e["loaded_models"].as_array().and_then(|m| m.first()) {
+                Some(m) => cmd_load(cfg, Some(&show(m)), force)?,
+                None if !loaded_llm(cfg).is_empty() => cmd_unload(cfg, None)?,
+                None => {}
+            }
         }
     }
+    if busy.is_some() {
+        crate::exit(1);
+    }
     Ok(())
+}
+
+/// Why the GPU is not ours to switch now, if it is someone else's.
+fn gpu_busy_elsewhere(cfg: &Config) -> Option<String> {
+    if let Some(lock) = &cfg.gpu_lock
+        && job::lock_held(lock)
+        && !job::held_by_caller(lock)
+    {
+        let who: Vec<String> = job::lock_holders(lock)
+            .iter()
+            .map(|h| format!("pid {}", h["pid"]))
+            .collect();
+        return Some(format!(
+            "the GPU lock {} is held{}",
+            lock.display(),
+            if who.is_empty() {
+                String::new()
+            } else {
+                format!(" by {}", who.join(", "))
+            }
+        ));
+    }
+    if let Some((unit, _)) = gpu_jobs(cfg).first() {
+        return Some(format!("GPU job {unit} is running"));
+    }
+    for o in ["llm", "comfy"] {
+        let svc = cfg.svc(o);
+        if svc.has_unit()
+            && let Some(s) = system::stray(cfg, svc)
+            && !s["kind"].is_null()
+        {
+            return Some(format!(
+                "pid {} ({}) holds the {o} port and local-ai does not manage it",
+                show(&s["pid"]),
+                show(&s["kind"])
+            ));
+        }
+    }
+    None
 }
 
 fn gpu_line(g: &Obj) -> String {
@@ -1374,20 +1437,37 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         Some(n) => format!("{RUN_PREFIX}{n}"),
         None => format!("{RUN_PREFIX}{}-{}", system::getpid(), random_hex3()),
     };
-    if name.is_some() {
+    // A named scope must be free: checked now and again after the lock wait, before anything is stopped. A failed
+    // one (left by a local-ai that was killed before its reset-failed) is cleared.
+    let name_free = || {
+        if name.is_none() {
+            return;
+        }
+        let scope = format!("{unit}.scope");
         let st = run(
-            &["systemctl", "--user", "is-active", &format!("{unit}.scope")],
+            &[
+                "systemctl",
+                "--user",
+                "show",
+                &scope,
+                "-p",
+                "ActiveState",
+                "--value",
+            ],
             None,
         );
-        if text::strip(&st.stdout) == "active" {
-            die(
-                &format!(
-                    "run: {unit}.scope is already running; pick another --name or stop it first"
-                ),
+        match text::strip(&st.stdout) {
+            "inactive" | "" => {}
+            "failed" => {
+                run(&["systemctl", "--user", "reset-failed", &scope], None);
+            }
+            state => die(
+                &format!("run: {scope} is {state}; pick another --name or stop it first"),
                 1,
-            );
+            ),
         }
-    }
+    };
+    name_free();
     let job_label = name.clone().unwrap_or_else(|| prog.clone());
     // The lock first (never stop a service while someone else's job holds the GPU), then free the GPU, then check RAM:
     // a ComfyUI that holds 23 GB must be gone before MemAvailable is measured.
@@ -1396,6 +1476,7 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     } else {
         None
     };
+    name_free();
     if gpu {
         free_gpu_for_job(cfg, &job_label, force);
     }
@@ -1406,13 +1487,15 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         true,
         None,
         (&memory_max, &memory_swap_max),
+        &[],
     );
     eprintln!(
         "local-ai: running in {unit}.scope (memory_max {memory_max}, memory_swap_max {memory_swap_max}, oom_score_adj {OOM_SCORE_ADJ}{})",
         if gpu { ", owns the GPU" } else { "" }
     );
     let desc = format!(
-        "--description=local-ai run: {}",
+        "--description={}{}",
+        if gpu { job::GPU_DESC } else { job::RUN_DESC },
         text::head(&text::shlex_join(cmd), 200)
     );
     let mut c = std::process::Command::new("systemd-run");

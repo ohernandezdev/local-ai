@@ -24,7 +24,8 @@ COMMANDS
                     up/down/restart also stop a llama-server or ComfyUI started by hand on the service port.
                     Any other program on that port is left alone and the command fails; --force stops it too.
   status            what is running, URLs, loaded LLM model, ComfyUI launch, GPU jobs, GPU lock, VRAM  (--json)
-  restore <file>    put llm / comfy / firecrawl back as a saved `status --json` had them (managed ones only)
+  restore <file>    put llm / comfy / firecrawl back as a saved `status --json` had them (managed ones only;
+                    exit 1 and llm/comfy untouched while the GPU lock, a GPU job or a hand-started ComfyUI is someone else's)
   models            LLM models + ComfyUI pipelines and model files          (--json)
   load <model>      load an LLM model now; unloads the other
   unload [model]    unload the loaded LLM model (frees VRAM, router stays up)
