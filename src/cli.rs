@@ -687,6 +687,9 @@ fn cmd_status(cfg: &Config, as_json: bool) {
                 "held".to_string()
             } else {
                 format!("held by {}", holders.join(", "))
+            } + &match l["waiting"].as_u64() {
+                Some(n) if n > 0 => format!("; {n} waiting"),
+                _ => String::new(),
             }
         ));
     }

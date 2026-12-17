@@ -12,12 +12,79 @@ use std::sync::{Arc, Mutex};
 
 // ---------- GPU lock ----------
 
-/// Processes of this user that have the file open, keeping only the top of each tree (a shell that took the lock,
-/// not every child that inherited the descriptor).
+/// The flock() entries of a file in /proc/locks: the pid that took the lock (None when free) and the pids waiting.
+/// Lines look like "100: FLOCK  ADVISORY  WRITE 4242 103:07:5261 0 EOF"; waiters "100: -> FLOCK ...".
+fn lock_entries(path: &Path) -> (Option<i64>, Vec<i64>) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(m) = std::fs::metadata(path) else {
+        return (None, vec![]);
+    };
+    let dev = m.dev();
+    let id = format!(
+        "{:02x}:{:02x}:{}",
+        libc::major(dev),
+        libc::minor(dev),
+        m.ino()
+    );
+    let (mut holder, mut waiters) = (None, Vec::new());
+    for l in std::fs::read_to_string("/proc/locks")
+        .unwrap_or_default()
+        .lines()
+    {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let waiting = f.get(1) == Some(&"->");
+        let f = if waiting { &f[1..] } else { &f[..] };
+        if f.get(1) != Some(&"FLOCK") || f.get(5) != Some(&id.as_str()) {
+            continue;
+        }
+        let pid = f.get(4).and_then(|p| p.parse::<i64>().ok());
+        match (waiting, pid) {
+            (true, Some(p)) => waiters.push(p),
+            (false, Some(p)) => holder = Some(p),
+            _ => {}
+        }
+    }
+    (holder, waiters)
+}
+
+/// True when the file is flock()ed by anyone.
+pub fn lock_held(path: &Path) -> bool {
+    lock_entries(path).0.is_some()
+}
+
+fn alive(pid: i64) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Who holds the lock. /proc/locks names the process that called flock(); with `exec 9>LOCK; flock 9` that flock(1)
+/// process is gone and the lock lives on in the shell's descriptor, so the holders are then the processes that have
+/// the file open, minus the waiters and their parents (a script blocked in `flock 9` has it open too), keeping only
+/// the top of each tree (not every child that inherited the descriptor).
 pub fn lock_holders(path: &Path) -> Vec<Value> {
+    let (Some(locker), waiters) = lock_entries(path) else {
+        return vec![];
+    };
     let Ok(target) = std::fs::canonicalize(path) else {
         return vec![];
     };
+    let describe = |p: i64| {
+        let argv = system::proc_argv(&p.to_string()).unwrap_or_default();
+        json!({"pid": p, "cmd": text::head(&argv.join(" "), 120)})
+    };
+    if alive(locker) && has_open(locker, &target) {
+        return vec![describe(locker)];
+    }
+    let mut excluded: Vec<i64> = Vec::new();
+    for w in &waiters {
+        let mut p = *w;
+        for _ in 0..64 {
+            if p <= 1 {
+                break;
+            }
+            excluded.push(p);
+            p = ppid(p);
+        }
+    }
     let mut pids: Vec<i64> = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/proc") {
         for e in rd.flatten() {
@@ -25,17 +92,14 @@ pub fn lock_holders(path: &Path) -> Vec<Value> {
             let Ok(pid) = name.parse::<i64>() else {
                 continue;
             };
-            if has_open(pid, &target) {
+            if !excluded.contains(&pid) && has_open(pid, &target) {
                 pids.push(pid);
             }
         }
     }
     pids.iter()
         .filter(|p| !pids.contains(&ppid(**p)))
-        .map(|p| {
-            let argv = system::proc_argv(&p.to_string()).unwrap_or_default();
-            json!({"pid": p, "cmd": text::head(&argv.join(" "), 120)})
-        })
+        .map(|p| describe(*p))
         .collect()
 }
 
@@ -57,32 +121,12 @@ fn ppid(pid: i64) -> i64 {
         .unwrap_or(0)
 }
 
-/// True when the file is flock()ed by anyone (/proc/locks has an entry for its inode).
-pub fn lock_held(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(m) = std::fs::metadata(path) else {
-        return false;
-    };
-    let dev = m.dev();
-    let id = format!(
-        "{:02x}:{:02x}:{}",
-        libc::major(dev),
-        libc::minor(dev),
-        m.ino()
-    );
-    let locks = std::fs::read_to_string("/proc/locks").unwrap_or_default();
-    // "1: FLOCK  ADVISORY  WRITE 4242 00:1f:123 0 EOF"; waiters are "1: -> FLOCK ..." and do not hold it
-    locks.lines().any(|l| {
-        let f: Vec<&str> = l.split_whitespace().collect();
-        f.get(1) == Some(&"FLOCK") && f.get(5) == Some(&id.as_str())
-    })
-}
-
 /// `status --json` → `gpu_lock`.
 pub fn lock_status(path: &Path) -> Value {
-    let held = lock_held(path);
+    let (holder, waiters) = lock_entries(path);
+    let held = holder.is_some();
     json!({"path": path.display().to_string(), "held": held,
-           "holders": if held { lock_holders(path) } else { vec![] }})
+           "holders": if held { lock_holders(path) } else { vec![] }, "waiting": waiters.len()})
 }
 
 /// True when the caller already holds the lock: a script that ran `exec 9>LOCK; flock 9` and then calls

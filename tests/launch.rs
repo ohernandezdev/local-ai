@@ -581,6 +581,47 @@ fn a_gpu_job_waits_for_the_lock_unless_its_caller_holds_it() {
 }
 
 #[test]
+fn status_names_the_lock_holder_not_the_waiters() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let lock = w.tmp.join("gpu.lock");
+    let ready = w.tmp.join("holding");
+    // the pattern the tests use: the flock(1) process that took the lock exits, the shell keeps it
+    let mut a = Command::new("bash")
+        .args([
+            "-c",
+            &format!(
+                "exec 9>{l}; flock 9; touch {r}; sleep 30",
+                l = lock.display(),
+                r = ready.display()
+            ),
+        ])
+        .spawn()
+        .unwrap();
+    wait_for("the holder", || ready.exists());
+    let mut b = Command::new("bash")
+        .args([
+            "-c",
+            &format!("exec 8>{l}; flock 8; true", l = lock.display()),
+        ])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let s = w.status();
+    unsafe { libc::kill(a.id() as i32, libc::SIGKILL) };
+    let _ = a.wait();
+    let _ = b.wait();
+    let l = &s["gpu_lock"];
+    assert_eq!(l["held"], true, "{l}");
+    assert_eq!(l["waiting"], 1, "{l}");
+    let holders = l["holders"].as_array().unwrap();
+    assert_eq!(holders.len(), 1, "{l}");
+    assert_eq!(holders[0]["pid"], a.id(), "{l}");
+}
+
+#[test]
 fn a_gpu_job_does_not_kill_an_unmanaged_comfyui_without_force() {
     if !need_systemd() {
         return;
