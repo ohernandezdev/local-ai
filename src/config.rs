@@ -203,6 +203,16 @@ pub fn size_bytes(value: &str) -> Result<Option<i64>, ()> {
     Ok(Some((n * unit) as i64))
 }
 
+/// A size as systemd reads it: its suffixes are uppercase only ("48g" would be ignored, leaving no cap).
+pub fn systemd_size(value: &str) -> String {
+    let s = text::strip(value);
+    if s.eq_ignore_ascii_case("infinity") {
+        "infinity".into()
+    } else {
+        s.to_uppercase()
+    }
+}
+
 pub fn load() -> Config {
     load_from(&config_path())
 }

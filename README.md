@@ -135,11 +135,15 @@ runs the memory guard, so a ComfyUI holding 23 GB no longer makes it refuse. Its
 units: `up llm` or `up comfy` stops it (before their memory guard runs), as they stop each other, and `down`
 (gpu/all) stops it too. A llama-server
 or ComfyUI started by hand on a service port may be another test's render: the job refuses (exit 1) instead of
-killing it, unless `--force`. `--name NAME` names the scope `local-ai-run-NAME.scope`.
+killing it, unless `--force`. `--name NAME` names the scope `local-ai-run-NAME.scope`. A GPU job is marked with
+the service ports it shares the GPU with, so another setup (a test config with its own ports) never stops it.
+Inside a GPU job, `up llm|comfy` is refused: it would stop the job itself. A ComfyUI test uses `up comfy --profile`
+instead of `run --gpu`.
 
 **Every `run`** now has a watchdog and reports peaks. It stops the command (SIGTERM, then SIGKILL after 10 s) when
 MemAvailable drops below `[run] watchdog_min_available_gb` (8) or the system's swap grows by more than
-`watchdog_swap_growth_gb` (2) since the start; `0` turns either off. At the end it prints the peak VRAM of the card
+`watchdog_swap_growth_gb` (2) since the start; `0` turns either off. A run that starts below the MemAvailable line
+(`--force` past the guard) keeps only the swap check. At the end it prints the peak VRAM of the card
 and of the job's own processes (nvidia-smi every second), the scope's peak RAM (`memory.peak`), the lowest
 MemAvailable and the swap growth; `--stats FILE` writes them, the exit code and the watchdog's verdict as JSON.
 `--memory-max` / `--memory-swap-max` give one run its own cap.
@@ -165,7 +169,9 @@ args = ["--disable-pinned-memory", "--cache-ram", "18", "24"]
 GPU, its PIDs, VRAM and elapsed time. **`restore FILE`** puts llm, comfy (with the launch it had) and firecrawl back
 as a saved `status --json` had them, with the model the LLM had loaded (or none); it only stops or starts services
 local-ai manages and says so for the rest. While the GPU is someone else's (their GPU lock, a GPU job, or a ComfyUI
-or llama-server started by hand) it leaves llm and comfy as they are, says why and exits 1: run it again later.
+or llama-server started by hand, or a ComfyUI running a test's launch while this session does not hold the GPU lock)
+it leaves llm and comfy as they are, says why and exits 1: run it again later, or hold the lock for the session
+(`exec 9>LOCK; flock 9`), which is what makes a profiled ComfyUI yours to stop.
 
 ## For agents
 

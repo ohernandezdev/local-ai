@@ -14,13 +14,21 @@ use std::sync::{Arc, Mutex};
 
 /// The flock() entries of a file in /proc/locks: whether someone holds it, and the pids waiting for it.
 /// Lines look like "100: FLOCK  ADVISORY  WRITE 4242 103:07:5261 0 EOF"; waiters "100: -> FLOCK ...". Matched by
-/// inode only: the device /proc/locks prints is the superblock's, which is not stat's st_dev on btrfs subvolumes.
+/// device and inode; on btrfs by inode alone, since /proc/locks prints the superblock's device there, which is not
+/// stat's st_dev for a subvolume.
 fn lock_entries(path: &Path) -> (bool, Vec<i64>) {
     use std::os::unix::fs::MetadataExt;
     let Ok(m) = std::fs::metadata(path) else {
         return (false, vec![]);
     };
     let ino = m.ino().to_string();
+    let dev = format!("{:02x}:{:02x}", libc::major(m.dev()), libc::minor(m.dev()));
+    let btrfs = {
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap_or_default();
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        let ok = unsafe { libc::statfs(c.as_ptr(), &mut st) } == 0;
+        ok && st.f_type as i64 == 0x9123683E
+    };
     let (mut held, mut waiters) = (false, Vec::new());
     for l in std::fs::read_to_string("/proc/locks")
         .unwrap_or_default()
@@ -29,9 +37,10 @@ fn lock_entries(path: &Path) -> (bool, Vec<i64>) {
         let f: Vec<&str> = l.split_whitespace().collect();
         let waiting = f.get(1) == Some(&"->");
         let f = if waiting { &f[1..] } else { &f[..] };
-        if f.get(1) != Some(&"FLOCK")
-            || f.get(5).and_then(|d| d.rsplit(':').next()) != Some(ino.as_str())
-        {
+        let Some((d, i)) = f.get(5).and_then(|x| x.rsplit_once(':')) else {
+            continue;
+        };
+        if f.get(1) != Some(&"FLOCK") || i != ino || (!btrfs && d != dev) {
             continue;
         }
         if waiting {
@@ -157,53 +166,97 @@ pub fn acquire_gpu_lock(cfg: &Config) -> Option<std::fs::File> {
                 1,
             )
         });
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Some(f);
-    }
-    let who: Vec<String> = lock_holders(path)
-        .iter()
-        .map(|h| format!("pid {} ({})", h["pid"], text::show(&h["cmd"])))
-        .collect();
-    eprintln!(
-        "local-ai: waiting for the GPU lock {} (held by {}) ...",
-        path.display(),
-        if who.is_empty() {
-            "another process".to_string()
-        } else {
-            who.join(", ")
-        }
-    );
     let t0 = system::monotonic();
+    let mut waited = false;
     loop {
-        while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                crate::die("flock on the GPU lock failed", 1);
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if !waited {
+                let who: Vec<String> = lock_holders(path)
+                    .iter()
+                    .map(|h| format!("pid {} ({})", h["pid"], text::show(&h["cmd"])))
+                    .collect();
+                eprintln!(
+                    "local-ai: waiting for the GPU lock {} (held by {}) ...",
+                    path.display(),
+                    if who.is_empty() {
+                        "another process".to_string()
+                    } else {
+                        who.join(", ")
+                    }
+                );
+                waited = true;
+            }
+            while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    crate::die("flock on the GPU lock failed", 1);
+                }
             }
         }
-        // A GPU job still running here let go of the lock because its own script takes it: it is that script's
-        // turn, not ours. Give the lock back and queue again.
-        let running: Vec<String> = crate::memory::run_scope_units()
-            .into_iter()
-            .filter(|u| text::truthy(&scope_extra(cfg, u, None)["gpu"]))
-            .collect();
+        // A GPU job still running without the lock (its script took it and let go, or its local-ai was killed):
+        // the GPU is still in use. Give the lock back and queue again.
+        let running = other_gpu_jobs(cfg);
         if running.is_empty() {
             break;
         }
         unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        if !waited {
+            eprintln!(
+                "local-ai: waiting for GPU job {} to end ...",
+                running.join(", ")
+            );
+            waited = true;
+        }
         system::sleep(2.0);
     }
-    eprintln!(
-        "local-ai: got the GPU lock after {}",
-        fmt_secs(system::monotonic() - t0)
-    );
+    if waited {
+        eprintln!(
+            "local-ai: got the GPU lock after {}",
+            fmt_secs(system::monotonic() - t0)
+        );
+    }
     Some(f)
 }
 
 // ---------- run scopes in status ----------
 
-/// Description prefixes of `local-ai run` scopes: a GPU job's says so.
+/// Description prefix of a `local-ai run` scope.
 pub const RUN_DESC: &str = "local-ai run: ";
-pub const GPU_DESC: &str = "local-ai run --gpu: ";
+
+/// Description prefix of a GPU job: it names the service ports it shares the GPU with, so a GPU job belongs to the
+/// config (machine setup) that started it, and a test config with its own ports never sees the real jobs.
+pub fn gpu_desc(cfg: &Config) -> String {
+    format!(
+        "local-ai run --gpu {}/{}: ",
+        cfg.svc("llm").port,
+        cfg.svc("comfy").port
+    )
+}
+
+/// The command part of a run scope's description.
+pub fn desc_command(d: &str) -> &str {
+    if d.starts_with("local-ai run") {
+        d.split_once(": ").map(|x| x.1).unwrap_or(d)
+    } else {
+        d
+    }
+}
+
+/// The `local-ai run` scope this process runs in, if any.
+pub fn own_scope() -> Option<String> {
+    let raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = raw.lines().find_map(|l| l.strip_prefix("0::"))?;
+    let unit = path.rsplit('/').next()?;
+    (unit.starts_with(RUN_PREFIX) && unit.ends_with(".scope")).then(|| unit.to_string())
+}
+
+/// GPU jobs of this config running now, the caller's own job left out.
+pub fn other_gpu_jobs(cfg: &Config) -> Vec<String> {
+    let own = own_scope();
+    crate::memory::run_scope_units()
+        .into_iter()
+        .filter(|u| Some(u) != own.as_ref() && text::truthy(&scope_extra(cfg, u, None)["gpu"]))
+        .collect()
+}
 
 /// `1h02m`, `3m07s`, `42s`.
 pub fn fmt_secs(s: f64) -> String {
@@ -273,8 +326,6 @@ pub fn scope_extra(cfg: &Config, unit: &str, gpu: Option<&Value>) -> Value {
             "show",
             unit,
             "-p",
-            "Conflicts",
-            "-p",
             "ControlGroup",
             "-p",
             "ActiveEnterTimestampMonotonic",
@@ -290,11 +341,7 @@ pub fn scope_extra(cfg: &Config, unit: &str, gpu: Option<&Value>) -> Value {
             .unwrap_or("")
             .to_string()
     };
-    // marked in the description (works without service units); Conflicts= for jobs started before the marker
-    let owns_gpu = get("Description").starts_with(GPU_DESC)
-        || get("Conflicts")
-            .split_whitespace()
-            .any(|u| !u.is_empty() && (u == cfg.svc("llm").unit || u == cfg.svc("comfy").unit));
+    let owns_gpu = get("Description").starts_with(&gpu_desc(cfg));
     let pids = cgroup_pids(&get("ControlGroup"));
     let since: f64 = get("ActiveEnterTimestampMonotonic").parse().unwrap_or(0.0);
     let elapsed = if since > 0.0 {
@@ -360,7 +407,20 @@ impl Watch {
         let has_gpu = system::which("nvidia-smi").is_some();
         let (s2, p2) = (stop.clone(), peaks.clone());
         let handle = std::thread::spawn(move || {
-            let (_, swap0) = meminfo();
+            let (avail0, swap0) = meminfo();
+            // started below the line already (run --force, or a low min_available_gb): that check would only kill
+            // the command at once, so it is off for this run
+            let min_avail = if min_avail > 0.0 && (avail0 as f64) < min_avail * GIB {
+                eprintln!(
+                    "local-ai: watchdog: MemAvailable is {:.1} GiB at start, below watchdog_min_available_gb = {}; \
+                     only the swap check is on for this run",
+                    avail0 as f64 / GIB,
+                    text::fmt_g(min_avail)
+                );
+                0.0
+            } else {
+                min_avail
+            };
             let cg_of = || -> Option<String> {
                 let raw = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
                 raw.lines()

@@ -111,7 +111,7 @@ impl World {
                  memory_swap_max = \"0\"\nmin_available_gb = 0\n\
                  [comfy]\nport = {COMFY_PORT}\nunit = \"{COMFY}\"\ncommand = \"{t}/comfy\"\nmodels_dir = \"{t}/models\"\n\
                  [comfy.profiles.lowram]\nargs = [\"--disable-pinned-memory\", \"--cache-ram\", \"18\", \"24\"]\n\
-                 memory_max = \"3G\"\nmemory_swap_max = \"1G\"\n\
+                 memory_max = \"3g\"\nmemory_swap_max = \"1G\"\n\
                  [gpu]\nlock = \"{t}/gpu.lock\"\n{extra}"
             ),
         )
@@ -933,41 +933,68 @@ fn the_watchdog_stops_a_run_when_memavailable_is_too_low() {
         return;
     }
     let w = world();
-    // a threshold far above the real free memory: the watchdog fires on its first sample
-    let config = w.config("[run]\nwatchdog_min_available_gb = 100000\n");
+    // a line 1.5 GiB under the free memory now, and a command that takes 4 GiB: it crosses the line
+    let line = mem_available_gib() - 1.5;
+    let config = w.config(&format!("[run]\nwatchdog_min_available_gb = {line:.2}\n"));
     let stats = w.tmp.join("stats.json");
     let t0 = Instant::now();
     let r = cli(
         &config,
         &[
             "run",
-            "--force",
+            "--memory-max",
+            "8G",
             "--stats",
             stats.to_str().unwrap(),
             "--",
-            "sleep",
-            "60",
+            "env",
+            "LOCAL_AI_TEST_HELPER=hog:4:60",
+            test_exe().to_str().unwrap(),
+            "helper_entry",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+            "-q",
         ],
         &[],
     );
     assert!(
-        t0.elapsed() < Duration::from_secs(20),
+        t0.elapsed() < Duration::from_secs(45),
         "watchdog did not stop it"
     );
     assert_eq!(r.code, 143, "{}", r.stderr);
+    assert!(r.stderr.contains("watchdog: MemAvailable"), "{}", r.stderr);
+    let s = json(&std::fs::read_to_string(&stats).unwrap());
+    assert!(s["watchdog"].as_str().unwrap().contains("MemAvailable"));
+    // already below the line at start (run --force past the guard): that check is off, the command runs
+    let low = w.config("[run]\nwatchdog_min_available_gb = 100000\n");
+    let r = cli(&low, &["run", "--force", "--", "sleep", "1"], &[]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
     assert!(
-        r.stderr.contains("watchdog: MemAvailable")
-            && r.stderr.contains("< watchdog_min_available_gb = 100000"),
+        r.stderr.contains("only the swap check is on for this run"),
         "{}",
         r.stderr
     );
-    let s = json(&std::fs::read_to_string(&stats).unwrap());
-    assert!(s["watchdog"].as_str().unwrap().contains("MemAvailable"));
     // 0 turns it off
     let off = w.config("[run]\nwatchdog_min_available_gb = 0\nwatchdog_swap_growth_gb = 0\n");
     let r = cli(&off, &["run", "--", "sleep", "1.5"], &[]);
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert!(!r.stderr.contains("watchdog"), "{}", r.stderr);
+}
+
+fn mem_available_gib() -> f64 {
+    let m = std::fs::read_to_string("/proc/meminfo").unwrap();
+    let kb: f64 = m
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    kb / 1048576.0
 }
 
 // ---- restore ----
@@ -1013,7 +1040,24 @@ fn restore_brings_back_the_saved_launch_and_stops_what_was_down() {
         .tmp
         .write("empty.json", &w.cli(&["status", "--json"]).stdout);
     assert_eq!(w.cli(&["up", "comfy", "--", "--cache-ram", "1"]).code, 0);
+    // a ComfyUI with a test's launch is someone's test unless this session holds the GPU lock
     let r = cli(&config, &["restore", empty.to_str().unwrap()], &[]);
+    assert_eq!(r.code, 1, "{}", r.all());
+    assert!(
+        r.stdout.contains("ComfyUI runs with a test's launch"),
+        "{}",
+        r.stdout
+    );
+    assert!(active(COMFY));
+    let r = sh(
+        &format!(
+            "exec 9>{l}; flock 9; {b} restore {f}",
+            l = w.tmp.join("gpu.lock").display(),
+            b = bin().display(),
+            f = empty.display()
+        ),
+        &[("LOCAL_AI_CONFIG", config.to_str().unwrap())],
+    );
     assert_eq!(r.code, 0, "{}", r.all());
     assert!(
         r.stdout.contains("comfy: stopped (it was down)"),
@@ -1167,4 +1211,104 @@ fn a_gpu_job_is_one_without_service_units_too() {
         d.all()
     );
     assert_eq!(finish(job).code, 143);
+}
+
+#[test]
+fn gpu_jobs_of_another_setup_are_left_alone() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = w.config("");
+    // the same machine with other service ports (the real setup, from the tests' point of view)
+    let t = w.tmp.path().display();
+    let other = w.tmp.write(
+        "other.toml",
+        &format!(
+            "[llm]\nport = 18983\nunit = \"\"\nmin_available_gb = 0\nmemory_max = \"2G\"\nmemory_swap_max = \"0\"\n\
+             [comfy]\nport = 18984\nunit = \"\"\nmodels_dir = \"{t}/models\"\n"
+        ),
+    );
+    let marker = w.tmp.join("other-ran");
+    let job = spawn_cli(
+        &other,
+        &[
+            "run",
+            "--gpu",
+            "--name",
+            "t-other",
+            "--",
+            "sh",
+            "-c",
+            &format!("touch {}; sleep 60", marker.display()),
+        ],
+    );
+    wait_for("the other setup's job", || marker.exists());
+    let d = cli(&config, &["down"], &[]);
+    assert!(!d.stdout.contains("t-other"), "{}", d.all());
+    assert_eq!(cli(&config, &["up", "comfy"], &[]).code, 0);
+    assert!(
+        active("local-ai-run-t-other.scope"),
+        "a test config stopped another setup's GPU job"
+    );
+    let s = json(&cli(&config, &["status", "--json"], &[]).stdout);
+    let r = s["memory"]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "t-other")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        r["gpu"], false,
+        "another setup's job counted as this one's: {r}"
+    );
+    assert!(
+        cli(&other, &["down"], &[])
+            .stdout
+            .contains("t-other: stopped GPU job")
+    );
+    assert_eq!(finish(job).code, 143);
+}
+
+#[test]
+fn inside_a_gpu_job_up_is_refused_and_restore_does_not_count_the_job() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = w.config("");
+    let saved = w
+        .tmp
+        .write("before.json", &w.cli(&["status", "--json"]).stdout);
+    let b = bin().display().to_string();
+    let r = cli(
+        &config,
+        &["run", "--gpu", "--name", "t-inner", "--", &b, "up", "comfy"],
+        &[],
+    );
+    assert_eq!(r.code, 1, "{}", r.all());
+    assert!(
+        r.stderr
+            .contains("runs inside GPU job local-ai-run-t-inner.scope"),
+        "{}",
+        r.stderr
+    );
+    assert!(!active(COMFY));
+    let r = cli(
+        &config,
+        &[
+            "run",
+            "--gpu",
+            "--name",
+            "t-inner",
+            "--",
+            &b,
+            "restore",
+            saved.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(!r.stdout.contains("left as they are"), "{}", r.stdout);
 }

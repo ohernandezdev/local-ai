@@ -136,9 +136,9 @@ pub fn resolve(cfg: &Config, profile: Option<&str>, extra: &[String]) -> Option<
                 );
             }
             if key == "memory_max" {
-                l.memory_max = Some(s);
+                l.memory_max = Some(crate::config::systemd_size(&s));
             } else {
-                l.memory_swap_max = Some(s);
+                l.memory_swap_max = Some(crate::config::systemd_size(&s));
             }
         }
     }
@@ -158,7 +158,7 @@ impl Launch {
             ("memory_swap_max", &self.memory_swap_max),
         ] {
             if let Some(v) = v
-                && (v.contains('\n') || size_bytes(v).is_err())
+                && (v.chars().any(char::is_control) || size_bytes(v).is_err())
             {
                 return Err(format!("{k} = {} is not a systemd size", text::quoted(v)));
             }
@@ -172,8 +172,10 @@ impl Launch {
 /// the port local-ai waits on.
 pub fn check_args(args: &[String]) -> Result<(), String> {
     for a in args {
-        if a.contains('\n') {
-            return Err("a ComfyUI argument can't contain a newline".into());
+        if a.chars().any(char::is_control) {
+            return Err(
+                "a ComfyUI argument can't contain a newline or another control character".into(),
+            );
         }
         let flag = a.split('=').next().unwrap_or("");
         if flag.len() >= 4
@@ -218,12 +220,13 @@ pub fn render(cfg: &Config, l: &Launch) -> String {
     );
     if let Some(m) = &l.memory_max {
         s += &format!(
-            "MemoryMax={m}\nOOMScoreAdjust={}\n",
+            "MemoryMax={}\nOOMScoreAdjust={}\n",
+            crate::config::systemd_size(m),
             crate::config::OOM_SCORE_ADJ
         );
     }
     if let Some(m) = &l.memory_swap_max {
-        s += &format!("MemorySwapMax={m}\n");
+        s += &format!("MemorySwapMax={}\n", crate::config::systemd_size(m));
     }
     s
 }
@@ -357,6 +360,8 @@ mod tests {
             &["--listen=0.0.0.0"],
             &["--liste"],
             &["a\nb"],
+            &["a\rb"],
+            &["a\0b"],
         ] {
             assert!(v(bad).is_err(), "{bad:?}");
         }

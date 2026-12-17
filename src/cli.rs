@@ -286,11 +286,10 @@ fn unload_and_wait(cfg: &Config, model: &Value) -> Res<()> {
 
 // ---------- commands ----------
 
-/// GPU jobs (`local-ai run --gpu`) running now: (scope unit, name).
+/// GPU jobs (`local-ai run --gpu`) of this config running now, the caller's own left out: (scope unit, name).
 fn gpu_jobs(cfg: &Config) -> Vec<(String, String)> {
-    memory::run_scope_units()
+    job::other_gpu_jobs(cfg)
         .into_iter()
-        .filter(|u| text::truthy(&job::scope_extra(cfg, u, None)["gpu"]))
         .map(|u| {
             let n = job::run_name(&u).unwrap_or_else(|| u.clone());
             (u, n)
@@ -314,6 +313,17 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launc
                 );
             }
         } else {
+            if let Some(own) = job::own_scope()
+                && text::truthy(&job::scope_extra(cfg, &own, None)["gpu"])
+            {
+                die(
+                    &format!(
+                        "this command runs inside GPU job {own}: starting {name} would stop that job (it conflicts \
+                         with the GPU services). Start ComfyUI or the LLM outside `local-ai run --gpu`"
+                    ),
+                    1,
+                );
+            }
             let st = system::stray(cfg, svc);
             if let Some(s) = &st
                 && !may_stop(s, force)
@@ -653,10 +663,7 @@ fn cmd_status(cfg: &Config, as_json: bool) {
             text::head(
                 &{
                     let d = show(&r["description"]);
-                    d.strip_prefix(job::GPU_DESC)
-                        .or_else(|| d.strip_prefix(job::RUN_DESC))
-                        .unwrap_or(&d)
-                        .to_string()
+                    job::desc_command(&d).to_string()
                 },
                 70
             )
@@ -732,7 +739,29 @@ fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
     };
     // The GPU services are left alone while the GPU is someone else's: their lock, a GPU job, or a ComfyUI or
     // llama-server started by hand (maybe another test's render). Firecrawl is restored anyway.
-    let busy = gpu_busy_elsewhere(cfg);
+    let mut busy = gpu_busy_elsewhere(cfg);
+    let comfy = cfg.svc("comfy");
+    if busy.is_none()
+        && !force
+        && comfy.has_unit()
+        && system::unit_active(comfy) == Some(true)
+        && let Some(now) = comfy::current(comfy.unit_arg())
+        && Some(&now)
+            != svcs
+                .get("comfy")
+                .and_then(|e| Launch::from_json(&e["launch"]))
+                .as_ref()
+        && !cfg
+            .gpu_lock
+            .as_ref()
+            .is_some_and(|l| job::held_by_caller(l))
+    {
+        busy = Some(format!(
+            "ComfyUI runs with a test's launch ({}) and this session does not hold the GPU lock; hold it for the \
+             session (exec 9>LOCK; flock 9), or pass --force if that ComfyUI is yours",
+            now.describe()
+        ));
+    }
     if let Some(why) = &busy {
         crate::say!("llm, comfy: left as they are: {why}. Run restore again when the GPU is free");
     }
@@ -1495,7 +1524,11 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     );
     let desc = format!(
         "--description={}{}",
-        if gpu { job::GPU_DESC } else { job::RUN_DESC },
+        if gpu {
+            job::gpu_desc(cfg)
+        } else {
+            job::RUN_DESC.to_string()
+        },
         text::head(&text::shlex_join(cmd), 200)
     );
     let mut c = std::process::Command::new("systemd-run");
@@ -1503,14 +1536,17 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         "--user",
         "--scope",
         "--quiet",
-        &format!("--unit={unit}"),
+        &format!("--unit={unit}.scope"),
         &desc,
     ])
     .args([
         "-p",
-        &format!("MemoryMax={memory_max}"),
+        &format!("MemoryMax={}", crate::config::systemd_size(&memory_max)),
         "-p",
-        &format!("MemorySwapMax={memory_swap_max}"),
+        &format!(
+            "MemorySwapMax={}",
+            crate::config::systemd_size(&memory_swap_max)
+        ),
     ]);
     if gpu {
         // `up llm` / `up comfy` stop this job, as they stop each other

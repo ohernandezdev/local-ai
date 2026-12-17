@@ -58,7 +58,10 @@ local-ai restore before.json                # 3. back to what you found
 - `status --json` shows each GPU job in `memory.runs` (name, gpu, pids, vram_mib, elapsed_s) and the lock holder
   in `gpu_lock` (holders, waiting).
 - `restore` leaves llm and comfy alone, and exits 1, while the GPU is someone else's (their lock, a GPU job, a
-  ComfyUI started by hand): run it again when they are done; never `--force` your way over another test.
+  ComfyUI started by hand, or a ComfyUI with a test's launch while you do not hold the lock): run it again when they
+  are done; never `--force` your way over another test. A ComfyUI test holds the lock for its whole session
+  (`exec 9>/tmp/chroma-gpu.lock; flock 9` before `up comfy --profile`), so its own `restore` may stop it.
+- Inside `run --gpu`, `local-ai up llm|comfy` is refused (it would stop your own job).
 
 ## Typical flows
 
