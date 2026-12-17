@@ -135,11 +135,14 @@ the lock it runs under), stops the LLM and ComfyUI services, then
 runs the memory guard, so a ComfyUI holding 23 GB no longer makes it refuse. Its scope has `Conflicts=` on both
 units: `up llm` or `up comfy` stops it (their memory guard runs first and counts the job as gone, so a refusal
 leaves it running), as they stop each other, and `down`
-(gpu/all) stops it too. While the job's session holds the `[gpu] lock`, `up`, `restart` and `load` from another
-session refuse (exit 1) to take the GPU from it, and from a ComfyUI running a test's launch; `--force` overrides and
-`down` always stops. Without a lock there are no sessions to tell apart, so nothing is refused. The scope is stopped
-when the command ends: a server it left in the background would hold the GPU with nobody owning it. A command
-stopped by the watchdog never exits 0. A llama-server
+(gpu/all) stops it too. The scope is stopped when the command ends: a server it left in the background would hold
+the GPU with nobody owning it. A command stopped by the watchdog never exits 0.
+
+**The GPU lock holder owns the GPU.** While another session holds the `[gpu] lock` (a GPU job holds it for its whole
+run; a test script holds it with `exec 9>LOCK; flock 9`), `up`, `restart`, `restore` and a `load` that has to start
+the LLM refuse (exit 1) to change the GPU services, unless what they ask for is already there. `--force`
+overrides, and `local-ai down` always stops: it is the human's way back. When the lock is free, anyone may switch.
+Without a `[gpu] lock` there are no sessions to tell apart and nothing is refused. A llama-server
 or ComfyUI started by hand on a service port may be another test's render: the job refuses (exit 1) instead of
 killing it, unless `--force`. `--name NAME` names the scope `local-ai-run-NAME.scope`. A GPU job is marked with
 the service ports it shares the GPU with, so another setup (a test config with its own ports) never stops it.
@@ -165,10 +168,8 @@ the arguments after `--` to `[comfy] command` (which must accept extra ComfyUI a
 `python main.py ...` and a wrapper ending in `"$@"` do). A profile can set `memory_max` / `memory_swap_max` for the
 unit. `status` lists the unit as managed with `launch` (profile, args, cap); the LLM's `Conflicts=` and anything that
 watches the unit (a desktop bar) work as before. A different launch restarts a running ComfyUI; the same one does
-nothing. `up comfy` without flags, `down comfy` and a reboot return to the default command, except that `up comfy`
-refuses (exit 1, `--force` overrides) to restart a ComfyUI running a test's launch while another session holds the
-GPU lock: that is the test's render. `restart comfy` and `up llm` refuse the same way, before stopping anything;
-`down` always stops. `--port` and
+nothing. `up comfy` without flags, `down comfy` and a reboot return to the default command (while another session
+holds the GPU lock, `up` refuses: see "The GPU lock holder owns the GPU"). `--port` and
 `--listen` are refused: local-ai waits on the configured port. Use absolute paths: the unit does not run in your
 directory, and an argument that is a relative path there (`raw`, `./out`) is refused. A node pack or weights kept in the test's folder go in an `extra_model_paths.yaml`
 (`custom_nodes:` and model folders), so nothing is cloned or linked into the ComfyUI install.
@@ -182,10 +183,9 @@ args = ["--disable-pinned-memory", "--cache-ram", "18", "24"]
 **`status`** shows the GPU lock (`gpu_lock`: held, holders) and each run scope with its name, whether it owns the
 GPU, its PIDs, VRAM and elapsed time. **`restore FILE`** puts llm, comfy (with the launch it had) and firecrawl back
 as a saved `status --json` had them, with the model the LLM had loaded (or none); it only stops or starts services
-local-ai manages and says so for the rest. While the GPU is someone else's (their GPU lock, a GPU job, or a ComfyUI
-or llama-server started by hand, or a ComfyUI running a test's launch while this session does not hold the GPU lock)
-it leaves llm and comfy as they are, says why and exits 1: run it again later, or hold the lock for the session
-(`exec 9>LOCK; flock 9`), which is what makes a profiled ComfyUI yours to stop.
+local-ai manages and says so for the rest. While the GPU is someone else's (another session holds the GPU lock, a
+GPU job runs, or a ComfyUI or llama-server started by hand that the saved state did not have holds a port) it
+leaves llm and comfy as they are, says why and exits 1: run it again later (`--force` overrides).
 
 ## For agents
 

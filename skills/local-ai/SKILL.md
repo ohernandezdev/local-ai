@@ -43,9 +43,7 @@ local-ai restore before.json                # 3. back to what you found
 
 - `run --gpu` waits for the GPU lock (`[gpu] lock`; a script that already holds it with `exec 9>LOCK; flock 9` is
   recognised, and a job script that takes it itself makes local-ai let go), stops the LLM and ComfyUI services first, then checks RAM. Its scope conflicts with both services:
-  `down` stops it; `up llm|comfy` stop it too, except that while another session holds the GPU lock `up`,
-  `restart` and `load` refuse to take the GPU from its job or its test ComfyUI (exit 1): wait, do not `--force`.
-  The scope ends with its command. It refuses (exit 1) when a ComfyUI or llama-server started by hand holds a
+  `down` stops it, and so does `up llm|comfy` while nobody else holds the lock. The scope ends with its command. It refuses (exit 1) when a ComfyUI or llama-server started by hand holds a
   service port, which may be another test's render: wait for it; `--force` stops it.
 - A GPU job has a watchdog (stops the command when MemAvailable < 8 GiB or swap grows > 2 GiB; `[run]` in the
   config; `--watchdog` for a plain `run`), and every `run` ends with one line of peaks: card and job VRAM, the
@@ -60,10 +58,11 @@ local-ai restore before.json                # 3. back to what you found
   (`custom_nodes:` and model folders work there) instead of cloning or linking into the ComfyUI install.
 - `status --json` shows each GPU job in `memory.runs` (name, gpu, pids, vram_mib, elapsed_s) and the lock holder
   in `gpu_lock` (holders, waiting).
-- `restore` leaves llm and comfy alone, and exits 1, while the GPU is someone else's (their lock, a GPU job, a
-  ComfyUI started by hand, or a ComfyUI with a test's launch while you do not hold the lock): run it again when they
-  are done; never `--force` your way over another test. A ComfyUI test holds the lock for its whole session
-  (`exec 9>/tmp/chroma-gpu.lock; flock 9` before `up comfy --profile`), so its own `restore` may stop it.
+- The GPU lock holder owns the GPU: while another session holds `/tmp/chroma-gpu.lock` (`status` shows who),
+  `up`, `restart`, `restore` and a `load` that must start the LLM refuse (exit 1). Wait; never `--force` your way
+  over another test, and do not run `local-ai down` then (it always stops: it is Omar's way back). A test script
+  holds the lock for its whole session (`exec 9>/tmp/chroma-gpu.lock; flock 9`); an agent whose shell calls are
+  separate can wrap the whole sequence in one call: `flock /tmp/chroma-gpu.lock bash test.sh`.
 - Inside `run --gpu`, `local-ai up llm|comfy` is refused (it would stop your own job).
 
 ## Typical flows

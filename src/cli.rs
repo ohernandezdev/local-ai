@@ -297,59 +297,77 @@ fn gpu_jobs(cfg: &Config) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Refuse (exit 1, `--force` overrides) to take the GPU from another session's work while that session holds the
-/// GPU lock: a ComfyUI running a test's launch (`want`: the launch the caller asks for; the same one is no change,
-/// None always is), or a GPU job. Without a `[gpu] lock` there are no sessions to tell apart, so nothing is refused.
-fn guard_test_comfy(cfg: &Config, want: Option<&Launch>, force: bool, action: &str) {
+/// The GPU lock holder owns the GPU. Some(reason) while another session holds the lock (not this process or an
+/// ancestor of it). Without a `[gpu] lock` there are no sessions to tell apart: None.
+fn gpu_owned_elsewhere(cfg: &Config) -> Option<String> {
+    let lock = cfg.gpu_lock.as_ref()?;
+    if !job::lock_held(lock) || job::held_by_caller(lock) {
+        return None;
+    }
+    let who: Vec<String> = job::lock_holders(lock)
+        .iter()
+        .map(|h| format!("pid {} ({})", h["pid"], text::head(&show(&h["cmd"]), 60)))
+        .collect();
+    Some(format!(
+        "the GPU lock {} is held by another session{}",
+        lock.display(),
+        if who.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", who.join(", "))
+        }
+    ))
+}
+
+/// Refuse (exit 1) to change the GPU services while another session owns the GPU. `--force` overrides; `down`
+/// never asks.
+fn refuse_if_owned_elsewhere(cfg: &Config, force: bool, action: &str) {
     if force {
         return;
     }
-    let Some(lock) = &cfg.gpu_lock else {
-        return;
-    };
-    let svc = cfg.svc("comfy");
-    let test_comfy = if svc.has_unit() && system::unit_active(svc) == Some(true) {
-        comfy::current(svc.unit_arg()).filter(|was| Some(was) != want)
-    } else {
-        None
-    };
-    let jobs = gpu_jobs(cfg);
-    if (test_comfy.is_none() && jobs.is_empty())
-        || !job::lock_held(lock)
-        || job::held_by_caller(lock)
-    {
-        return;
+    if let Some(why) = gpu_owned_elsewhere(cfg) {
+        die(
+            &format!(
+                "{why}. {action} would take the GPU from it: wait for the lock, or pass --force \
+                 (`local-ai down` always stops)"
+            ),
+            1,
+        );
     }
-    let what = match &test_comfy {
-        Some(l) => format!("comfy runs a test's launch ({})", l.describe()),
-        None => format!(
-            "GPU job {} is running",
-            jobs.iter()
-                .map(|(u, _)| u.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    };
-    die(
-        &format!(
-            "{what} and another session holds the GPU lock {}: {action} would kill that work. Wait for the lock, \
-             or pass --force",
-            lock.display()
-        ),
-        1,
-    );
+}
+
+/// The service is up as asked already (nothing to stop or restart).
+fn already_up(cfg: &Config, name: &str, want: Option<&Launch>) -> bool {
+    let svc = cfg.svc(name);
+    svc.has_unit()
+        && system::unit_active(svc) == Some(true)
+        && healthy(cfg, name)
+        && (name != "comfy" || comfy::current(svc.unit_arg()).as_ref() == want)
+        && gpu_jobs(cfg).is_empty()
 }
 
 fn cmd_up(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launch>) {
-    // before anything is stopped: starting the LLM or another ComfyUI launch ends a test's ComfyUI
+    // before anything is stopped: while another session owns the GPU, only a no-op goes through
+    let owned_elsewhere = !force && gpu_owned_elsewhere(cfg).is_some();
     for name in expand(cfg, target, "llm") {
-        match name.as_str() {
-            "comfy" => guard_test_comfy(cfg, launch, force, "starting comfy"),
-            "llm" => guard_test_comfy(cfg, None, force, "starting the LLM"),
-            _ => {}
+        if name != "firecrawl" && owned_elsewhere {
+            let want = if name == "comfy" { launch } else { None };
+            if !already_up(cfg, &name, want) {
+                refuse_if_owned_elsewhere(cfg, force, &format!("`up {name}`"));
+            }
         }
     }
     for name in expand(cfg, target, "llm") {
+        if name != "firecrawl"
+            && owned_elsewhere
+            && already_up(cfg, &name, if name == "comfy" { launch } else { None })
+        {
+            crate::say!(
+                "{name}: up at http://127.0.0.1:{} (as asked; the GPU lock is another session's, nothing changed)",
+                cfg.svc(&name).port
+            );
+            continue;
+        }
         let svc = cfg.svc(&name);
         if name == "firecrawl" {
             crate::say!("firecrawl: starting (docker compose up -d) ...");
@@ -570,11 +588,8 @@ fn cmd_down(cfg: &Config, target: Option<&str>, force: bool) {
 
 fn cmd_restart(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launch>) {
     let t = Some(target.filter(|t| !t.is_empty()).unwrap_or("llm"));
-    if expand(cfg, t, "llm").iter().any(|n| n == "comfy") {
-        guard_test_comfy(cfg, None, force, "restarting comfy"); // a restart stops even the same launch
-    }
-    if expand(cfg, t, "llm").iter().any(|n| n == "llm") {
-        guard_test_comfy(cfg, None, force, "starting the LLM");
+    if expand(cfg, t, "llm").iter().any(|n| n != "firecrawl") {
+        refuse_if_owned_elsewhere(cfg, force, "`restart`");
     }
     cmd_down(cfg, t, force);
     system::sleep(1.0);
@@ -597,7 +612,12 @@ fn cmd_status(cfg: &Config, as_json: bool) {
             let active = system::unit_active(s);
             e.insert("unit_active".into(), json!(active));
             if s.name == "comfy"
-                && active == Some(true)
+                && matches!(
+                    text::strip(
+                        &run(&["systemctl", "--user", "is-active", s.unit_arg()], None).stdout
+                    ),
+                    "active" | "activating" | "reloading"
+                )
                 && let Some(l) = comfy::current(s.unit_arg())
             {
                 e.insert("launch".into(), l.to_json());
@@ -816,23 +836,11 @@ fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
         .map(|e| e["unmanaged_process"]["pid"].clone())
         .filter(|p| !p.is_null())
         .collect();
-    let mut busy = gpu_busy_elsewhere(cfg, &saved_pids);
-    let comfy = cfg.svc("comfy");
-    if busy.is_none()
-        && !force
-        && comfy.has_unit()
-        && system::unit_active(comfy) == Some(true)
-        && let Some(now) = comfy::current(comfy.unit_arg())
-        && Some(&now) != saved_launch.as_ref()
-        && let Some(lock) = &cfg.gpu_lock
-        && !job::held_by_caller(lock)
-    {
-        busy = Some(format!(
-            "ComfyUI runs with a test's launch ({}) and this session does not hold the GPU lock; hold it for the \
-             session (exec 9>LOCK; flock 9), or pass --force if that ComfyUI is yours",
-            now.describe()
-        ));
-    }
+    let busy = if force {
+        None
+    } else {
+        gpu_busy_elsewhere(cfg, &saved_pids)
+    };
     if let Some(why) = &busy {
         crate::say!("llm, comfy: left as they are: {why}. Run restore again when the GPU is free");
     }
@@ -914,23 +922,8 @@ fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
 /// Why the GPU is not ours to switch now, if it is someone else's.
 /// `known`: pids of hand-started processes the saved state already had (they are part of what restore restores).
 fn gpu_busy_elsewhere(cfg: &Config, known: &[Value]) -> Option<String> {
-    if let Some(lock) = &cfg.gpu_lock
-        && job::lock_held(lock)
-        && !job::held_by_caller(lock)
-    {
-        let who: Vec<String> = job::lock_holders(lock)
-            .iter()
-            .map(|h| format!("pid {}", h["pid"]))
-            .collect();
-        return Some(format!(
-            "the GPU lock {} is held{}",
-            lock.display(),
-            if who.is_empty() {
-                String::new()
-            } else {
-                format!(" by {}", who.join(", "))
-            }
-        ));
+    if let Some(why) = gpu_owned_elsewhere(cfg) {
+        return Some(why);
     }
     if let Some((unit, _)) = gpu_jobs(cfg).first() {
         return Some(format!("GPU job {unit} is running"));
@@ -1715,8 +1708,26 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     let elapsed = system::monotonic() - t0;
     let (peaks, lock) = watch.finish();
     let scope = format!("{unit}.scope");
-    // only a scope this run created (systemd-run fails on a name taken meanwhile: that scope is someone else's)
-    if gpu && peaks.watchdog.is_none() && peaks.in_scope {
+    // only a scope this run created (systemd-run fails on a name taken meanwhile: that scope is someone else's).
+    // A command that ended before the watcher saw it in the scope: the scope started after our spawn.
+    let ours = peaks.in_scope || {
+        let since = run(
+            &[
+                "systemctl",
+                "--user",
+                "show",
+                &scope,
+                "-p",
+                "ActiveEnterTimestampMonotonic",
+                "--value",
+            ],
+            None,
+        );
+        text::strip(&since.stdout)
+            .parse::<f64>()
+            .is_ok_and(|us| us > 0.0 && us / 1e6 >= t0 - 0.5)
+    };
+    if gpu && peaks.watchdog.is_none() && ours {
         // a GPU job ends with its command: a server it left in the background would hold the GPU with no owner
         run(&["systemctl", "--user", "stop", &scope], None);
     }

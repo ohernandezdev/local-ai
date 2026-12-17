@@ -444,9 +444,9 @@ fn a_gpu_job_frees_the_gpu_shows_in_status_and_up_stops_it() {
     let up = w.cli(&["up", "comfy"]);
     assert_eq!(up.code, 1, "{}", up.all());
     assert!(
-        up.stderr.contains(
-            "GPU job local-ai-run-t-job.scope is running and another session holds the GPU lock"
-        ),
+        up.stderr
+            .contains(&format!("is held by another session: pid {}", job.id()))
+            && up.stderr.contains("`up comfy` would take the GPU from it"),
         "{}",
         up.stderr
     );
@@ -1063,15 +1063,7 @@ fn restore_brings_back_the_saved_launch_and_stops_what_was_down() {
         .tmp
         .write("empty.json", &w.cli(&["status", "--json"]).stdout);
     assert_eq!(w.cli(&["up", "comfy", "--", "--cache-ram", "1"]).code, 0);
-    // a ComfyUI with a test's launch is someone's test unless this session holds the GPU lock
-    let r = cli(&config, &["restore", empty.to_str().unwrap()], &[]);
-    assert_eq!(r.code, 1, "{}", r.all());
-    assert!(
-        r.stdout.contains("ComfyUI runs with a test's launch"),
-        "{}",
-        r.stdout
-    );
-    assert!(active(COMFY));
+    // the lock is free (or held by this session): the GPU is the caller's to put back
     let r = sh(
         &format!(
             "exec 9>{l}; flock 9; {b} restore {f}",
@@ -1173,7 +1165,7 @@ fn restore_leaves_the_gpu_alone_while_it_is_someone_elses() {
     // the job's local-ai holds the lock, which is what restore reports
     assert!(
         r.stdout.contains(&format!(
-            "left as they are: the GPU lock {} is held by pid {}",
+            "left as they are: the GPU lock {} is held by another session: pid {}",
             lock.display(),
             job.id()
         )),
@@ -1504,19 +1496,23 @@ fn seventh_review_cases() {
         "2",
     ]);
     let llm = w.cli(&["up", "llm"]);
+    // asking for what is already there changes nothing, so it goes through
+    let same = w.cli(&["up", "comfy", "--profile", "lowram"]);
     unsafe { libc::killpg(holder.id() as i32, libc::SIGKILL) };
+    assert_eq!(same.code, 0, "{}", same.all());
+    assert!(same.stdout.contains("nothing changed"), "{}", same.stdout);
     let _ = holder.wait();
     assert_eq!(restart.code, 1, "{}", restart.all());
     assert_eq!(llm.code, 1, "{}", llm.all());
     assert!(
-        llm.stderr.contains("starting the LLM would kill"),
+        llm.stderr.contains("`up llm` would take the GPU from it"),
         "{}",
         llm.stderr
     );
     assert!(!active(LLM));
     assert_eq!(r.code, 1, "{}", r.all());
     assert!(
-        r.stderr.contains("another session holds the GPU lock"),
+        r.stderr.contains("is held by another session"),
         "{}",
         r.stderr
     );
