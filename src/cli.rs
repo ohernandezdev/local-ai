@@ -743,6 +743,10 @@ fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
         }
         let e = &svcs[&name];
         let svc = cfg.svc(&name);
+        if name == "firecrawl" && healthy(cfg, &name) {
+            crate::say!("firecrawl: up (as it was)");
+            continue;
+        }
         if !was_managed(&name) {
             let pid = e["unmanaged_process"]["pid"].clone();
             crate::say!(
