@@ -739,6 +739,15 @@ fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
     };
     // The GPU services are left alone while the GPU is someone else's: their lock, a GPU job, or a ComfyUI or
     // llama-server started by hand (maybe another test's render). Firecrawl is restored anyway.
+    // the saved launch is checked before anything is stopped
+    let saved_launch = svcs
+        .get("comfy")
+        .and_then(|e| Launch::from_json(&e["launch"]));
+    if let Some(l) = &saved_launch
+        && let Err(err) = l.check()
+    {
+        die(&format!("restore: {file}: services.comfy.launch: {err}"), 2);
+    }
     let mut busy = gpu_busy_elsewhere(cfg);
     let comfy = cfg.svc("comfy");
     if busy.is_none()
@@ -746,15 +755,9 @@ fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
         && comfy.has_unit()
         && system::unit_active(comfy) == Some(true)
         && let Some(now) = comfy::current(comfy.unit_arg())
-        && Some(&now)
-            != svcs
-                .get("comfy")
-                .and_then(|e| Launch::from_json(&e["launch"]))
-                .as_ref()
-        && !cfg
-            .gpu_lock
-            .as_ref()
-            .is_some_and(|l| job::held_by_caller(l))
+        && Some(&now) != saved_launch.as_ref()
+        && let Some(lock) = &cfg.gpu_lock
+        && !job::held_by_caller(lock)
     {
         busy = Some(format!(
             "ComfyUI runs with a test's launch ({}) and this session does not hold the GPU lock; hold it for the \
@@ -819,20 +822,16 @@ fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
             continue;
         }
         let launch = if name == "comfy" {
-            Launch::from_json(&e["launch"])
+            saved_launch.clone()
         } else {
             None
         };
-        if let Some(l) = &launch
-            && let Err(err) = l.check()
-        {
-            die(&format!("restore: {file}: services.comfy.launch: {err}"), 2);
-        }
-        cmd_up(cfg, Some(&name), force, launch.as_ref());
+        // --force only claims a test's ComfyUI as this session's; the guard and port checks stay on
+        cmd_up(cfg, Some(&name), false, launch.as_ref());
         if name == "llm" {
             // the router holds one model: the one it had, or none
             match e["loaded_models"].as_array().and_then(|m| m.first()) {
-                Some(m) => cmd_load(cfg, Some(&show(m)), force)?,
+                Some(m) => cmd_load(cfg, Some(&show(m)), false)?,
                 None if !loaded_llm(cfg).is_empty() => cmd_unload(cfg, None)?,
                 None => {}
             }
@@ -1326,8 +1325,8 @@ fn random_hex3() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-const RUN_USAGE: &str = "usage: local-ai run [--force] [--gpu] [--name NAME] [--memory-max SIZE] [--memory-swap-max SIZE] \
-                         [--stats FILE] [--] <command> [args...]";
+const RUN_USAGE: &str = "usage: local-ai run [--force] [--gpu] [--name NAME] [--watchdog] [--memory-max SIZE] \
+                         [--memory-swap-max SIZE] [--stats FILE] [--] <command> [args...]";
 
 /// `run --gpu`: free the GPU for a job. Managed units are stopped; a llama-server or ComfyUI started by hand (maybe
 /// another test's) is stopped only with --force; any other program on a service port is not ours to judge: left alone.
@@ -1379,6 +1378,7 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     let mut force = false;
     let mut gpu = false;
+    let mut watchdog = false;
     let mut name: Option<String> = None;
     let mut memory_max = cfg.memory_max.clone();
     let mut memory_swap_max = cfg.memory_swap_max.clone();
@@ -1398,7 +1398,7 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
             flag,
             "--name" | "--memory-max" | "--memory-swap-max" | "--stats"
         );
-        if !takes_value && !matches!(a, "--force" | "--gpu") {
+        if !takes_value && !matches!(a, "--force" | "--gpu" | "--watchdog") {
             die(
                 &format!("run: unknown option '{a}'; put the command after --"),
                 2,
@@ -1420,6 +1420,7 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         match flag {
             "--force" => force = true,
             "--gpu" => gpu = true,
+            "--watchdog" => watchdog = true,
             "--name" => {
                 if !job::valid_name(&value) {
                     die(
@@ -1583,7 +1584,7 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         Err(e) => crash(system::os_error_name(&e), &system::errno_text(&e)),
     };
     RUN_CHILD.store(child.id() as i32, Ordering::SeqCst);
-    let watch = job::Watch::start(cfg, unit.clone(), child.id(), lock);
+    let watch = job::Watch::start(cfg, unit.clone(), child.id(), lock, gpu || watchdog);
     unsafe {
         // Ctrl-C reaches the command itself (same process group); SIGTERM/SIGHUP are passed on to it.
         libc::signal(libc::SIGINT, libc::SIG_IGN);

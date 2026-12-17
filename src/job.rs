@@ -49,6 +49,10 @@ fn lock_entries(path: &Path) -> (bool, Vec<i64>) {
             held = true;
         }
     }
+    // on btrfs the inode alone could be another file's: a holder must be visible too
+    if held && btrfs && lock_holders(path).is_empty() {
+        held = false;
+    }
     (held, waiters)
 }
 
@@ -148,7 +152,32 @@ pub fn held_by_caller(path: &Path) -> bool {
 /// Take the GPU lock for this process's lifetime (the descriptor is close-on-exec, so the command does not inherit
 /// it). Waits while someone else holds it. None when there is no lock to take (none configured, or the caller holds it).
 pub fn acquire_gpu_lock(cfg: &Config) -> Option<std::fs::File> {
-    let path = cfg.gpu_lock.as_ref()?;
+    let Some(path) = cfg.gpu_lock.as_ref() else {
+        // no lock to queue on: still never two GPU jobs at once
+        let t0 = system::monotonic();
+        let mut said = false;
+        loop {
+            let running = other_gpu_jobs(cfg);
+            if running.is_empty() {
+                break;
+            }
+            if !said {
+                eprintln!(
+                    "local-ai: waiting for GPU job {} to end ...",
+                    running.join(", ")
+                );
+                said = true;
+            }
+            system::sleep(2.0);
+        }
+        if said {
+            eprintln!(
+                "local-ai: the GPU is free after {}",
+                fmt_secs(system::monotonic() - t0)
+            );
+        }
+        return None;
+    };
     if held_by_caller(path) {
         eprintln!(
             "local-ai: GPU lock {} is held by this session already",
@@ -397,13 +426,24 @@ pub struct Watch {
 impl Watch {
     /// Sample until finished (memory every 0.2 s, nvidia-smi every second); stop the scope when the watchdog's limits
     /// are crossed.
-    pub fn start(cfg: &Config, scope: String, pid: u32, lock: Option<std::fs::File>) -> Watch {
+    /// `watchdog`: stop the command past the [run] limits (GPU jobs and `--watchdog`); peaks are always sampled.
+    pub fn start(
+        cfg: &Config,
+        scope: String,
+        pid: u32,
+        lock: Option<std::fs::File>,
+        watchdog: bool,
+    ) -> Watch {
         let lock_path = cfg.gpu_lock.clone();
         let lock = Arc::new(Mutex::new(lock));
         let l2 = lock.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let peaks = Arc::new(Mutex::new(Peaks::default()));
-        let (min_avail, max_growth) = (cfg.watchdog_min_available_gb, cfg.watchdog_swap_growth_gb);
+        let (min_avail, max_growth) = if watchdog {
+            (cfg.watchdog_min_available_gb, cfg.watchdog_swap_growth_gb)
+        } else {
+            (0.0, 0.0)
+        };
         let has_gpu = system::which("nvidia-smi").is_some();
         let (s2, p2) = (stop.clone(), peaks.clone());
         let handle = std::thread::spawn(move || {
@@ -532,8 +572,15 @@ impl Watch {
 
     pub fn finish(mut self) -> Peaks {
         self.stop.store(true, Ordering::SeqCst);
+        // a sample in flight may be waiting on nvidia-smi (up to 5 s): give it a second, not the GPU lock's time
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let t0 = system::monotonic();
+            while !h.is_finished() && system::monotonic() - t0 < 1.0 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
         }
         self.lock.lock().unwrap().take(); // the job is over: release the GPU lock
         self.peaks.lock().unwrap().clone()

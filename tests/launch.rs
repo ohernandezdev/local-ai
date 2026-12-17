@@ -942,6 +942,7 @@ fn the_watchdog_stops_a_run_when_memavailable_is_too_low() {
         &config,
         &[
             "run",
+            "--watchdog",
             "--memory-max",
             "8G",
             "--stats",
@@ -969,16 +970,25 @@ fn the_watchdog_stops_a_run_when_memavailable_is_too_low() {
     assert!(s["watchdog"].as_str().unwrap().contains("MemAvailable"));
     // already below the line at start (run --force past the guard): that check is off, the command runs
     let low = w.config("[run]\nwatchdog_min_available_gb = 100000\n");
-    let r = cli(&low, &["run", "--force", "--", "sleep", "1"], &[]);
+    let r = cli(
+        &low,
+        &["run", "--watchdog", "--force", "--", "sleep", "1"],
+        &[],
+    );
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert!(
         r.stderr.contains("only the swap check is on for this run"),
         "{}",
         r.stderr
     );
+    // a plain run (a server for hours, a bench) has no watchdog unless asked: peaks only
+    let r = cli(&low, &["run", "--force", "--", "sleep", "1"], &[]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(!r.stderr.contains("watchdog"), "{}", r.stderr);
+    assert!(r.stderr.contains("lowest MemAvailable"), "{}", r.stderr);
     // 0 turns it off
     let off = w.config("[run]\nwatchdog_min_available_gb = 0\nwatchdog_swap_growth_gb = 0\n");
-    let r = cli(&off, &["run", "--", "sleep", "1.5"], &[]);
+    let r = cli(&off, &["run", "--watchdog", "--", "sleep", "1.5"], &[]);
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert!(!r.stderr.contains("watchdog"), "{}", r.stderr);
 }
@@ -1311,4 +1321,61 @@ fn inside_a_gpu_job_up_is_refused_and_restore_does_not_count_the_job() {
     );
     assert_eq!(r.code, 0, "{}", r.all());
     assert!(!r.stdout.contains("left as they are"), "{}", r.stdout);
+}
+
+fn without_lock(w: &World, lock: &str) -> PathBuf {
+    let c = std::fs::read_to_string(w.config("")).unwrap();
+    let re = regex::Regex::new(r#"(?m)^lock = ".*"$"#).unwrap();
+    w.tmp.write(
+        "nolock.toml",
+        &re.replace(&c, format!("lock = {lock:?}").as_str()),
+    )
+}
+
+#[test]
+fn without_a_lock_a_gpu_job_still_waits_for_the_running_one() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = without_lock(&w, "");
+    let marker = w.tmp.join("a-ran");
+    let a = spawn_cli(
+        &config,
+        &[
+            "run",
+            "--gpu",
+            "--name",
+            "t-first",
+            "--",
+            "sh",
+            "-c",
+            &format!("touch {}; sleep 3", marker.display()),
+        ],
+    );
+    wait_for("the first job", || marker.exists());
+    let t0 = Instant::now();
+    let r = cli(
+        &config,
+        &["run", "--gpu", "--name", "t-second", "--", "true"],
+        &[],
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr
+            .contains("waiting for GPU job local-ai-run-t-first.scope to end"),
+        "{}",
+        r.stderr
+    );
+    assert!(t0.elapsed() >= Duration::from_secs(1), "did not wait");
+    assert_eq!(finish(a).code, 0);
+    // a relative lock path would be a different file in every directory
+    let bad = without_lock(&w, "gpu.lock");
+    let r = cli(&bad, &["status"], &[]);
+    assert_eq!(r.code, 2, "{}", r.all());
+    assert!(
+        r.stderr.contains("[gpu] lock must be an absolute path"),
+        "{}",
+        r.stderr
+    );
 }

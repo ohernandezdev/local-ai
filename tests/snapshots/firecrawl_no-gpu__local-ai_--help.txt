@@ -34,10 +34,10 @@ COMMANDS
   run [--force] [--] <cmd...>
                     run a model by hand (a bench, strata, llama-server, a test's venv script) inside its own systemd
                     scope with the same RAM cap as the service: past memory_max only that command is killed, never
-                    the desktop. A watchdog stops it when MemAvailable or swap cross the [run] limits, and it ends
-                    with a line of peaks: VRAM (card and job), RAM, lowest MemAvailable, swap growth.
-      --gpu         the job owns the GPU: waits for the [gpu] lock, stops llm/comfy first (then checks RAM),
-                    `up llm|comfy` and `down` stop it, status lists it with its VRAM
+                    the desktop. It ends with a line of peaks: VRAM (card and job), RAM, lowest MemAvailable, swap.
+      --gpu         the job owns the GPU: waits for the [gpu] lock (or a running GPU job), stops llm/comfy first
+                    (then checks RAM), has the watchdog; `up llm|comfy` and `down` stop it, status shows its VRAM
+      --watchdog    stop the command when MemAvailable or swap growth cross the [run] limits (on with --gpu)
       --name NAME   scope local-ai-run-NAME.scope, shown by name in status
       --memory-max SIZE / --memory-swap-max SIZE   this run's cap instead of [llm] memory_max
       --stats FILE  write the peaks, exit code and watchdog verdict as JSON

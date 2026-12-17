@@ -48,7 +48,7 @@ the link points at the build in `target/release`.
 - `[comfy]` the command that runs ComfyUI and its models folder; `[comfy.profiles.NAME]` launch profiles for tests.
 - `[firecrawl]` optional self-hosted Firecrawl (Docker Compose).
 - `[[pipelines]]` the image/video scripts you use, so `local-ai models` can list them with the exact command.
-- `[run]` the watchdog of `local-ai run`; `[gpu]` the lock file GPU jobs serialize on.
+- `[run]` the watchdog of GPU jobs; `[gpu]` the lock file GPU jobs serialize on.
 
 ## Commands
 
@@ -137,13 +137,16 @@ units: `up llm` or `up comfy` stops it (before their memory guard runs), as they
 or ComfyUI started by hand on a service port may be another test's render: the job refuses (exit 1) instead of
 killing it, unless `--force`. `--name NAME` names the scope `local-ai-run-NAME.scope`. A GPU job is marked with
 the service ports it shares the GPU with, so another setup (a test config with its own ports) never stops it.
-Inside a GPU job, `up llm|comfy` is refused: it would stop the job itself. A ComfyUI test uses `up comfy --profile`
+Without a `[gpu] lock`, `run --gpu` still waits for a running GPU job to end. Inside a GPU job, `up llm|comfy` is
+refused: it would stop the job itself. A ComfyUI test uses `up comfy --profile`
 instead of `run --gpu`.
 
-**Every `run`** now has a watchdog and reports peaks. It stops the command (SIGTERM, then SIGKILL after 10 s) when
+**A GPU job has a watchdog** (a plain `run` gets it with `--watchdog`; a server left running for hours does not
+want one that reacts to the whole system). It stops the command (SIGTERM, then SIGKILL after 10 s) when
 MemAvailable drops below `[run] watchdog_min_available_gb` (8) or the system's swap grows by more than
-`watchdog_swap_growth_gb` (2) since the start; `0` turns either off. A run that starts below the MemAvailable line
-(`--force` past the guard) keeps only the swap check. At the end it prints the peak VRAM of the card
+`watchdog_swap_growth_gb` (2) since the start, the rule the tests used; `0` turns either off. A run that starts
+below the MemAvailable line (`--force` past the guard) keeps only the swap check. **Every `run`** reports peaks:
+at the end it prints the peak VRAM of the card
 and of the job's own processes (nvidia-smi every second), the scope's peak RAM (`memory.peak`), the lowest
 MemAvailable and the swap growth; `--stats FILE` writes them, the exit code and the watchdog's verdict as JSON.
 `--memory-max` / `--memory-swap-max` give one run its own cap.

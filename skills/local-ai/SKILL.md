@@ -45,8 +45,9 @@ local-ai restore before.json                # 3. back to what you found
   recognised, and a job script that takes it itself makes local-ai let go), stops the LLM and ComfyUI services first, then checks RAM. Its scope conflicts with both services:
   `up llm|comfy` or `down` stop it. It refuses (exit 1) when a ComfyUI or llama-server started by hand holds a
   service port, which may be another test's render: wait for it; `--force` stops it.
-- Every `run` has a watchdog (stops the command when MemAvailable < 8 GiB or swap grows > 2 GiB; `[run]` in the
-  config) and ends with one line of peaks: card and job VRAM, the scope's RAM, lowest MemAvailable, swap growth.
+- A GPU job has a watchdog (stops the command when MemAvailable < 8 GiB or swap grows > 2 GiB; `[run]` in the
+  config; `--watchdog` for a plain `run`), and every `run` ends with one line of peaks: card and job VRAM, the
+  scope's RAM, lowest MemAvailable, swap growth.
   `--stats FILE` writes them as JSON. Do not write your own memory watcher or nvidia-smi sampler.
 - `--memory-max 48G` (and `--memory-swap-max`) give one run its own RAM cap instead of the LLM's 38G.
 - `up comfy --profile NAME` takes `[comfy.profiles.NAME]` (args, memory_max) from the config; arguments after `--`

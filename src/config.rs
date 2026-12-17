@@ -333,7 +333,16 @@ pub fn load_from(path: &Path) -> Config {
     let watchdog_swap_growth_gb = number(&run_sec, "run", "watchdog_swap_growth_gb");
     let gpu_lock = match gpu_sec.get("lock") {
         Some(Value::String(s)) if !text::strip(s).is_empty() => {
-            Some(PathBuf::from(paths::expanduser(text::strip(s))))
+            let p = PathBuf::from(paths::expanduser(text::strip(s)));
+            if !p.is_absolute() {
+                die(
+                    &format!(
+                        "{cfg_file}: [gpu] lock must be an absolute path (every caller must lock the same file)"
+                    ),
+                    2,
+                );
+            }
+            Some(p)
         }
         Some(Value::String(_)) | None => None,
         Some(_) => die(

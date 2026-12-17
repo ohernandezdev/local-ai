@@ -31,7 +31,7 @@ models_dir = "~/ComfyUI/models"
 # memory_max = "48G"
 
 [run]
-# Watchdog of every `local-ai run`: it stops the command (SIGTERM, SIGKILL 10 s later) when MemAvailable drops
+# Watchdog of GPU jobs (`local-ai run --gpu`, or `run --watchdog`): it stops the command (SIGTERM, SIGKILL 10 s later) when MemAvailable drops
 # below this many GiB, or when the system's swap grows by more than this many GiB after the start. 0 turns one off.
 watchdog_min_available_gb = 8
 watchdog_swap_growth_gb = 2
