@@ -1133,9 +1133,21 @@ fn restore_leaves_the_gpu_alone_while_it_is_someone_elses() {
     };
     std::thread::sleep(Duration::from_millis(500));
     let r = cli(&config, &["restore", saved.to_str().unwrap()], &[]);
+    let still_down = !active(COMFY);
+    // --force overrides the owner rule all the way, starting included
+    let forced = cli(
+        &config,
+        &["restore", "--force", saved.to_str().unwrap()],
+        &[],
+    );
+    let forced_up = active(COMFY);
+    assert_eq!(w.cli(&["down", "comfy"]).code, 0);
     // flock and its sleep (which inherited the locked descriptor) both go
     unsafe { libc::killpg(holder.id() as i32, libc::SIGKILL) };
     let _ = holder.wait();
+    assert!(still_down);
+    assert_eq!(forced.code, 0, "{}", forced.all());
+    assert!(forced_up, "{}", forced.all());
     assert_eq!(r.code, 1, "{}", r.all());
     assert!(
         r.stdout
@@ -1533,10 +1545,11 @@ fn seventh_review_cases() {
     for args in [
         &["run", "--stats", "--gpu", "--", "true"][..],
         &["run", "--name", "--gpu", "--", "true"],
+        &["up", "comfy", "--profile", "--force"],
     ] {
         let r = cli(&config, args, &[]);
         assert_eq!(r.code, 2, "{args:?}: {}", r.all());
-        assert!(r.stderr.contains("needs a value"), "{}", r.stderr);
+        assert!(r.stderr.contains("needs a "), "{}", r.stderr);
     }
 }
 

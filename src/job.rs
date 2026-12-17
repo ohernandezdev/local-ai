@@ -556,6 +556,11 @@ impl Watch {
                         } else {
                             None
                         };
+                        // a command that already ended on its own is not the watchdog's
+                        let why = why.filter(|_| {
+                            !s2.load(Ordering::SeqCst)
+                                && Path::new(&format!("/proc/{pid}")).exists()
+                        });
                         if let Some(w) = why {
                             fired = true;
                             eprintln!("local-ai: watchdog: {w}; stopping {scope}");

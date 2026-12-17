@@ -196,7 +196,9 @@ impl Launch {
 }
 
 /// ComfyUI flags whose value is a path.
-const PATH_FLAGS: [&str; 7] = [
+const PATH_FLAGS: [&str; 9] = [
+    "--tls-keyfile",
+    "--tls-certfile",
     "--input-directory",
     "--output-directory",
     "--temp-directory",
@@ -431,6 +433,7 @@ mod tests {
             None
         );
         assert_eq!(v(&["--input-directory=/w/in", "auto"]), None);
+        assert_eq!(v(&["--tls-keyfile", "key.pem"]).as_deref(), Some("key.pem"));
     }
 
     #[test]

@@ -319,10 +319,13 @@ fn gpu_owned_elsewhere(cfg: &Config) -> Option<String> {
     ))
 }
 
+/// Set by `restore --force`: its --force overrides the owner rule, not the memory guard or the port checks.
+static OWNER_FORCED: AtomicI32 = AtomicI32::new(0);
+
 /// Refuse (exit 1) to change the GPU services while another session owns the GPU. `--force` overrides; `down`
 /// never asks.
 fn refuse_if_owned_elsewhere(cfg: &Config, force: bool, action: &str) {
-    if force {
+    if force || OWNER_FORCED.load(Ordering::SeqCst) != 0 {
         return;
     }
     if let Some(why) = gpu_owned_elsewhere(cfg) {
@@ -348,7 +351,8 @@ fn already_up(cfg: &Config, name: &str, want: Option<&Launch>) -> bool {
 
 fn cmd_up(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launch>) {
     // before anything is stopped: while another session owns the GPU, only a no-op goes through
-    let owned_elsewhere = !force && gpu_owned_elsewhere(cfg).is_some();
+    let owned_elsewhere =
+        !force && OWNER_FORCED.load(Ordering::SeqCst) == 0 && gpu_owned_elsewhere(cfg).is_some();
     for name in expand(cfg, target, "llm") {
         if name != "firecrawl" && owned_elsewhere {
             let want = if name == "comfy" { launch } else { None };
@@ -434,9 +438,6 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launc
                 if system::unit_active(osvc) == Some(true) {
                     crate::say!("{o}: stopping (shares the GPU with {name})");
                 }
-                if o == "comfy" && osvc.has_unit() {
-                    comfy::apply(cfg, osvc.unit_arg(), None); // a test's launch does not outlive the stop
-                }
                 let st = system::stray(cfg, osvc);
                 match &st {
                     Some(s) if may_stop(s, force) => {
@@ -491,6 +492,11 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launc
                     ),
                     1,
                 );
+            }
+            // the LLM is up, so ComfyUI is down (Conflicts=): a test's launch does not outlive that stop
+            let csvc = cfg.svc("comfy");
+            if name == "llm" && csvc.has_unit() && system::unit_active(csvc) != Some(true) {
+                comfy::apply(cfg, csvc.unit_arg(), None);
             }
         }
         let t0 = now();
@@ -815,7 +821,11 @@ fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
             2,
         );
     };
-    let was_up = |n: &str| svcs.get(n).is_some_and(|e| text::truthy(&e["running"]));
+    // up, or starting (unit active before it answers) when the snapshot was taken
+    let was_up = |n: &str| {
+        svcs.get(n)
+            .is_some_and(|e| text::truthy(&e["running"]) || e["unit_active"] == json!(true))
+    };
     let was_managed = |n: &str| {
         svcs.get(n)
             .is_some_and(|e| n == "firecrawl" || e["unit_active"] == json!(true))
@@ -837,6 +847,7 @@ fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
         .filter(|p| !p.is_null())
         .collect();
     let busy = if force {
+        OWNER_FORCED.store(1, Ordering::SeqCst);
         None
     } else {
         gpu_busy_elsewhere(cfg, &saved_pids)
@@ -1393,8 +1404,9 @@ const RUN_USAGE: &str = "usage: local-ai run [--force] [--gpu] [--name NAME] [--
 
 /// `run --gpu`: free the GPU for a job. Managed units are stopped; a llama-server or ComfyUI started by hand (maybe
 /// another test's) is stopped only with --force; any other program on a service port is not ours to judge: left alone.
-fn free_gpu_for_job(cfg: &Config, job: &str, force: bool) {
-    // every refusal first, so that a refusal stops nothing
+/// `run --gpu`'s refusals about processes started by hand on the service ports (exit 1), before anything else;
+/// returns the ones --force will stop.
+fn gpu_strays(cfg: &Config, force: bool) -> Vec<(&'static str, Value)> {
     let mut strays = Vec::new();
     for o in ["llm", "comfy"] {
         let svc = cfg.svc(o);
@@ -1426,6 +1438,10 @@ fn free_gpu_for_job(cfg: &Config, job: &str, force: bool) {
             strays.push((o, s));
         }
     }
+    strays
+}
+
+fn free_gpu_for_job(cfg: &Config, job: &str, strays: Vec<(&'static str, Value)>) {
     for (o, s) in strays {
         eprintln!(
             "local-ai: {o}: stopping unmanaged process pid {} (--force; the GPU goes to {job})",
@@ -1606,6 +1622,7 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     } else {
         vec![]
     };
+    let strays = if gpu { gpu_strays(cfg, force) } else { vec![] };
     memory::guard_capped(
         cfg,
         &format!("run {prog}"),
@@ -1616,7 +1633,7 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         &stopping,
     );
     if gpu {
-        free_gpu_for_job(cfg, &job_label, force);
+        free_gpu_for_job(cfg, &job_label, strays);
     }
     eprintln!(
         "local-ai: running in {unit}.scope (memory_max {memory_max}, memory_swap_max {memory_swap_max}, oom_score_adj {OOM_SCORE_ADJ}{})",
@@ -1860,6 +1877,7 @@ pub fn main(cfg: &Config, argv: &[String]) -> i32 {
             if argv[i] == "--profile" {
                 profile = Some(
                     argv.get(i + 1)
+                        .filter(|v| !v.starts_with('-'))
                         .cloned()
                         .unwrap_or_else(|| die("--profile needs a name", 2)),
                 );
