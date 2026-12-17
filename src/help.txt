@@ -28,7 +28,7 @@ COMMANDS
   unload [model]    unload the loaded LLM model (frees VRAM, router stays up)
   test [svc]        end-to-end check: LLM answer + tok/s, ComfyUI stats    (--json; default: running ones)
   gpu               GPU usage: VRAM, temperature, power, processes          (--json)
-  run [--force] [--] <cmd...>
+  run [--gpu] [--name NAME] [--watchdog] [--stats FILE] [--memory-max SIZE] [--force] [--] <cmd...>
                     run a model by hand (a bench, strata, llama-server, a test's venv script) inside its own systemd
                     scope with the same RAM cap as the service: past memory_max only that command is killed, never
                     the desktop. It ends with a line of peaks: VRAM (card and job), RAM, lowest MemAvailable, swap.

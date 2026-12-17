@@ -1365,8 +1365,7 @@ fn without_a_lock_a_gpu_job_still_waits_for_the_running_one() {
     );
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert!(
-        r.stderr
-            .contains("waiting for GPU job local-ai-run-t-first.scope to end"),
+        r.stderr.contains("waiting for the GPU lock"),
         "{}",
         r.stderr
     );
@@ -1400,8 +1399,7 @@ fn the_caller_holding_the_lock_still_waits_for_its_running_gpu_job() {
     );
     assert_eq!(r.code, 0, "{}", r.all());
     assert!(
-        r.stderr
-            .contains("waiting for GPU job local-ai-run-t-one.scope to end"),
+        r.stderr.contains("waiting for the GPU lock"),
         "{}",
         r.stderr
     );
@@ -1462,4 +1460,57 @@ fn relative_paths_after_the_double_dash_are_refused() {
         assert!(r.stderr.contains("give an absolute path"), "{}", r.stderr);
     }
     assert!(!active(COMFY));
+}
+
+#[test]
+fn seventh_review_cases() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = w.config("");
+    let lock = w.tmp.join("gpu.lock");
+    // another session holds the lock and runs ComfyUI with its launch: a plain `up comfy` does not restart it
+    assert_eq!(w.cli(&["up", "comfy", "--profile", "lowram"]).code, 0);
+    let pid = systemctl(&["show", COMFY, "-p", "MainPID", "--value"]);
+    let mut holder = {
+        use std::os::unix::process::CommandExt;
+        Command::new("flock")
+            .args([lock.to_str().unwrap(), "sleep", "30"])
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    let r = w.cli(&["up", "comfy"]);
+    unsafe { libc::killpg(holder.id() as i32, libc::SIGKILL) };
+    let _ = holder.wait();
+    assert_eq!(r.code, 1, "{}", r.all());
+    assert!(
+        r.stderr.contains("another session holds the GPU lock"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(systemctl(&["show", COMFY, "-p", "MainPID", "--value"]), pid);
+    assert!(dropin().exists());
+    // a refused GPU job stops nothing: the memory guard runs before the services are stopped
+    let strict = w.tmp.write(
+        "strict.toml",
+        &std::fs::read_to_string(&config)
+            .unwrap()
+            .replace("min_available_gb = 0", "min_available_gb = 100000"),
+    );
+    let r = cli(&strict, &["run", "--gpu", "--", "true"], &[]);
+    assert_eq!(r.code, 3, "{}", r.all());
+    assert!(active(COMFY), "the refused job stopped ComfyUI");
+    assert!(dropin().exists());
+    // a flag value that is another flag is a missing value
+    for args in [
+        &["run", "--stats", "--gpu", "--", "true"][..],
+        &["run", "--name", "--gpu", "--", "true"],
+    ] {
+        let r = cli(&config, args, &[]);
+        assert_eq!(r.code, 2, "{args:?}: {}", r.all());
+        assert!(r.stderr.contains("needs a value"), "{}", r.stderr);
+    }
 }

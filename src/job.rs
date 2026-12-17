@@ -151,41 +151,30 @@ pub fn held_by_caller(path: &Path) -> bool {
 
 /// Take the GPU lock for this process's lifetime (the descriptor is close-on-exec, so the command does not inherit
 /// it). Waits while someone else holds it. None when there is no lock to take (none configured, or the caller holds it).
-pub fn acquire_gpu_lock(cfg: &Config) -> Option<std::fs::File> {
-    let path = cfg.gpu_lock.as_ref();
-    let caller_holds = path.is_some_and(|p| held_by_caller(p));
-    if caller_holds {
-        eprintln!(
-            "local-ai: GPU lock {} is held by this session already",
-            path.map(|p| p.display().to_string()).unwrap_or_default()
-        );
-    }
-    let Some(path) = path.filter(|_| !caller_holds) else {
-        // no lock to queue on (none configured, or the caller holds it): still never two GPU jobs at once
-        let t0 = system::monotonic();
-        let mut said = false;
-        loop {
-            let running = other_gpu_jobs(cfg);
-            if running.is_empty() {
-                break;
-            }
-            if !said {
-                eprintln!(
-                    "local-ai: waiting for GPU job {} to end ...",
-                    running.join(", ")
-                );
-                said = true;
-            }
-            system::sleep(2.0);
-        }
-        if said {
-            eprintln!(
-                "local-ai: the GPU is free after {}",
-                fmt_secs(system::monotonic() - t0)
-            );
-        }
-        return None;
+pub fn acquire_gpu_lock(cfg: &Config) -> Option<(std::fs::File, PathBuf)> {
+    // Without a [gpu] lock, or when the caller holds it already, GPU jobs still queue on an internal lock of this
+    // setup, so two of them never pass the "no GPU job running" check at the same time.
+    let internal = || {
+        let rt = std::env::var("XDG_RUNTIME_DIR")
+            .unwrap_or_else(|_| format!("/run/user/{}", system::getuid()));
+        PathBuf::from(format!(
+            "{rt}/local-ai-gpu-{}-{}.lock",
+            cfg.svc("llm").port,
+            cfg.svc("comfy").port
+        ))
     };
+    let path = match cfg.gpu_lock.as_ref() {
+        Some(p) if held_by_caller(p) => {
+            eprintln!(
+                "local-ai: GPU lock {} is held by this session already",
+                p.display()
+            );
+            internal()
+        }
+        Some(p) => p.clone(),
+        None => internal(),
+    };
+    let path = &path;
     let f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -244,7 +233,7 @@ pub fn acquire_gpu_lock(cfg: &Config) -> Option<std::fs::File> {
             fmt_secs(system::monotonic() - t0)
         );
     }
-    Some(f)
+    Some((f, path.clone()))
 }
 
 // ---------- run scopes in status ----------
@@ -312,7 +301,7 @@ pub fn run_name(unit: &str) -> Option<String> {
 }
 
 pub fn valid_name(name: &str) -> bool {
-    let re = regex::Regex::new(r"^[A-Za-z0-9_.-]{1,64}$").unwrap();
+    let re = regex::Regex::new(r"^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}$").unwrap();
     let unnamed = regex::Regex::new(r"^\d+-[0-9a-f]{6}$").unwrap();
     re.is_match(name) && !unnamed.is_match(name)
 }
@@ -433,12 +422,12 @@ impl Watch {
         cfg: &Config,
         scope: String,
         pid: u32,
-        lock: Option<std::fs::File>,
+        lock: Option<(std::fs::File, PathBuf)>,
         watchdog: bool,
         sample_gpu: bool,
     ) -> Watch {
-        let lock_path = cfg.gpu_lock.clone();
-        let lock = Arc::new(Mutex::new(lock));
+        let lock_path = lock.as_ref().map(|(_, p)| p.clone());
+        let lock = Arc::new(Mutex::new(lock.map(|(f, _)| f)));
         let l2 = lock.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let peaks = Arc::new(Mutex::new(Peaks::default()));

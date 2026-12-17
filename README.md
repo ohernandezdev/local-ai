@@ -137,7 +137,9 @@ units: `up llm` or `up comfy` stops it (before their memory guard runs), as they
 or ComfyUI started by hand on a service port may be another test's render: the job refuses (exit 1) instead of
 killing it, unless `--force`. `--name NAME` names the scope `local-ai-run-NAME.scope`. A GPU job is marked with
 the service ports it shares the GPU with, so another setup (a test config with its own ports) never stops it.
-Without a `[gpu] lock`, `run --gpu` still waits for a running GPU job to end. Inside a GPU job, `up llm|comfy` is
+Without a `[gpu] lock` (or when the caller holds it), GPU jobs still queue on an internal lock of this setup
+(`$XDG_RUNTIME_DIR/local-ai-gpu-<llm port>-<comfy port>.lock`), so two never run at once. The memory guard runs before
+any service is stopped, counting the services about to stop as gone, so a refusal stops nothing. Inside a GPU job, `up llm|comfy` is
 refused: it would stop the job itself. A ComfyUI test uses `up comfy --profile`
 instead of `run --gpu`.
 
@@ -157,7 +159,9 @@ the arguments after `--` to `[comfy] command` (which must accept extra ComfyUI a
 `python main.py ...` and a wrapper ending in `"$@"` do). A profile can set `memory_max` / `memory_swap_max` for the
 unit. `status` lists the unit as managed with `launch` (profile, args, cap); the LLM's `Conflicts=` and anything that
 watches the unit (a desktop bar) work as before. A different launch restarts a running ComfyUI; the same one does
-nothing. `up comfy` without flags, `down comfy` and a reboot return to the default command. `--port` and
+nothing. `up comfy` without flags, `down comfy` and a reboot return to the default command, except that `up comfy`
+refuses (exit 1, `--force` overrides) to restart a ComfyUI running a test's launch while another session holds the
+GPU lock: that is the test's render. `--port` and
 `--listen` are refused: local-ai waits on the configured port. Use absolute paths: the unit does not run in your
 directory, and an argument that is a relative path there (`raw`, `./out`) is refused. A node pack or weights kept in the test's folder go in an `extra_model_paths.yaml`
 (`custom_nodes:` and model folders), so nothing is cloned or linked into the ComfyUI install.

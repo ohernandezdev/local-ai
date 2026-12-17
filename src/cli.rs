@@ -389,6 +389,25 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launc
             let mut verb = "start";
             if name == "comfy" && svc.has_unit() {
                 let was = comfy::current(svc.unit_arg());
+                // a ComfyUI running a test's launch while another session holds the GPU lock is that test's render
+                if !force
+                    && was.is_some()
+                    && was.as_ref() != launch
+                    && system::unit_active(svc) == Some(true)
+                    && let Some(lock) = &cfg.gpu_lock
+                    && job::lock_held(lock)
+                    && !job::held_by_caller(lock)
+                {
+                    die(
+                        &format!(
+                            "comfy runs a test's launch ({}) and another session holds the GPU lock {}: restarting \
+                             it would kill that test's work. Wait for the lock, or pass --force",
+                            was.map(|l| l.describe()).unwrap_or_default(),
+                            lock.display()
+                        ),
+                        1,
+                    );
+                }
                 if comfy::apply(cfg, svc.unit_arg(), launch)
                     && matches!(
                         text::strip(
@@ -1435,6 +1454,7 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
                 None => {
                     i += 1;
                     argv.get(i)
+                        .filter(|v| !v.starts_with('-'))
                         .cloned()
                         .unwrap_or_else(|| die(&format!("run: {flag} needs a value"), 2))
                 }
@@ -1532,9 +1552,18 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         None
     };
     name_free();
-    if gpu {
-        free_gpu_for_job(cfg, &job_label, force);
-    }
+    // The guard runs before anything is stopped, so a refusal costs nothing: the services --gpu is about to stop
+    // count as gone (their processes are left out, their memory as freed).
+    let stopping: Vec<String> = if gpu {
+        ["llm", "comfy"]
+            .iter()
+            .map(|o| cfg.svc(o))
+            .filter(|svc| svc.has_unit() && system::unit_active(svc) == Some(true))
+            .map(|svc| svc.unit.clone())
+            .collect()
+    } else {
+        vec![]
+    };
     memory::guard_capped(
         cfg,
         &format!("run {prog}"),
@@ -1542,8 +1571,11 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         true,
         None,
         (&memory_max, &memory_swap_max),
-        &[],
+        &stopping,
     );
+    if gpu {
+        free_gpu_for_job(cfg, &job_label, force);
+    }
     eprintln!(
         "local-ai: running in {unit}.scope (memory_max {memory_max}, memory_swap_max {memory_swap_max}, oom_score_adj {OOM_SCORE_ADJ}{})",
         if gpu { ", owns the GPU" } else { "" }
@@ -1634,6 +1666,20 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     let elapsed = system::monotonic() - t0;
     let peaks = watch.finish();
     let scope = format!("{unit}.scope");
+    if peaks.watchdog.is_some() {
+        // the main process is gone; children that ignore SIGTERM are not: SIGKILL what is left of the scope
+        let t1 = system::monotonic();
+        while text::strip(&run(&["systemctl", "--user", "is-active", &scope], None).stdout)
+            == "active"
+            && system::monotonic() - t1 < 10.0
+        {
+            system::sleep(0.5);
+        }
+        run(
+            &["systemctl", "--user", "kill", "--signal=SIGKILL", &scope],
+            None,
+        );
+    }
     let result = run(
         &[
             "systemctl",

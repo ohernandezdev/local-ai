@@ -143,18 +143,13 @@ pub fn resolve(cfg: &Config, profile: Option<&str>, extra: &[String]) -> Option<
         }
     }
     // the unit runs in ComfyUI's directory, not the caller's: a relative path would point somewhere else
-    for a in extra {
-        let rel = !a.starts_with('-')
-            && !a.starts_with('/')
-            && (a.starts_with("./") || a.starts_with("../") || std::path::Path::new(a).exists());
-        if rel {
-            die(
-                &format!(
-                    "'{a}' is a path relative to your directory, but ComfyUI does not run there: give an absolute path"
-                ),
-                2,
-            );
-        }
+    if let Some(p) = relative_path(extra) {
+        die(
+            &format!(
+                "'{p}' is a relative path, but ComfyUI does not run in your directory: give an absolute path"
+            ),
+            2,
+        );
     }
     l.args.extend(extra.iter().cloned());
     if let Err(e) = check_args(&l.args) {
@@ -179,6 +174,43 @@ impl Launch {
         }
         Ok(())
     }
+}
+
+/// ComfyUI flags whose value is a path.
+const PATH_FLAGS: [&str; 7] = [
+    "--input-directory",
+    "--output-directory",
+    "--temp-directory",
+    "--user-directory",
+    "--base-directory",
+    "--extra-model-paths-config",
+    "--front-end-root",
+];
+
+/// The first value of a path flag (`--flag VALUE...` or `--flag=VALUE`) that is not absolute.
+pub fn relative_path(args: &[String]) -> Option<String> {
+    let mut in_path_flag = false;
+    for a in args {
+        if a.starts_with('-') {
+            let (flag, inline) = match a.split_once('=') {
+                Some((f, v)) => (f, Some(v)),
+                None => (a.as_str(), None),
+            };
+            in_path_flag = PATH_FLAGS.contains(&flag);
+            if in_path_flag
+                && let Some(v) = inline
+                && !v.starts_with('/')
+            {
+                return Some(v.to_string());
+            }
+            if inline.is_some() {
+                in_path_flag = false;
+            }
+        } else if in_path_flag && !a.starts_with('/') {
+            return Some(a.clone());
+        }
+    }
+    None
 }
 
 /// Arguments a launch may not carry: a newline (it would end the ExecStart= line), or `--port` / `--listen`
@@ -363,6 +395,23 @@ mod tests {
         assert!(l.check().is_ok() == size_bytes("48 G").is_ok());
         l.memory_swap_max = Some("lots".into());
         assert!(l.check().is_err());
+    }
+
+    #[test]
+    fn relative_values_of_path_flags() {
+        let v = |a: &[&str]| relative_path(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(v(&["--output-directory", "raw"]).as_deref(), Some("raw"));
+        assert_eq!(v(&["--input-directory=./in"]).as_deref(), Some("./in"));
+        assert_eq!(
+            v(&["--extra-model-paths-config", "/a.yaml", "b.yaml"]).as_deref(),
+            Some("b.yaml")
+        );
+        assert_eq!(v(&["--cache-ram", "18", "24"]), None);
+        assert_eq!(
+            v(&["--output-directory", "/w/raw", "--cache-ram", "18"]),
+            None
+        );
+        assert_eq!(v(&["--input-directory=/w/in", "auto"]), None);
     }
 
     #[test]
