@@ -35,20 +35,24 @@ Out of scope: the quickshell bar (Omar's config, reads unit states only); comfy 
 ## Tasks
 
 - [x] 1 comfy launch drop-in + profiles + status
-- [x] 2-3 run --gpu/--name/--stats/watchdog/caps
-- [x] 4 lock (status names the holder, not the waiters; a job script that takes the lock itself is let go)
+- [x] 2-3 run --gpu/--name/--stats/--watchdog/caps
+- [x] 4 lock: the GPU lock holder owns the GPU (up/restart/restore/load refuse while another session holds it;
+      down always stops); holders from fdinfo; internal lock when none is configured
 - [x] 5 restore
-- [x] tests: tests/launch.rs (14, real systemd, test-only units), snapshots changed only in help/usage
+- [x] tests: tests/launch.rs (25, real systemd, test-only units and ports), snapshots changed only in help/usage
 - [x] docs: README, config.example.toml, help.txt, skills/local-ai
-- [x] review: two /code-review high rounds on PR #12, every finding fixed with a test
-- [ ] live e2e under the GPU lock (real ComfyUI with a profile, status --json, run --gpu probe, restore)
+- [x] review: twelve /code-review high rounds on PR #12, every finding fixed with a test
+- [x] live e2e under /tmp/chroma-gpu.lock (real ComfyUI with a profile, status --json, run --gpu probe, restore)
 - [ ] merge, deploy to ~/src/local-ai + install.sh, installed skill, Omar's config ([gpu] lock, lowram profile)
 
 ## Evidence
 
-- `cargo test --release`: unit 28, cli 21, launch 14, memguard 17, snapshots 206: all pass; clippy -D warnings, fmt clean.
+- `cargo test --release`: unit 29, cli 21, launch 25, memguard 18, snapshots 206: all pass; clippy -D warnings, fmt
+  clean. Pre-existing flakes: snapshots list any real run scope on the PC; the `help | true` broken-pipe case.
 - install.sh rendered into a temp dir gives units identical to the installed ones (no unit change on deploy).
+- Live e2e (PR #12 description): /system_stats argv carries the profile and dirs; status --json shows comfy managed
+  with `launch`; the GPU job showed name/pids/2364 MiB VRAM and held the lock; restore left the services as found.
 
 ## Next step
 
-Live e2e when /tmp/chroma-gpu.lock is free (Valdelena and DWD r2 renders hold it on 2026-12-17), then merge + deploy.
+Merge, deploy, set `[gpu] lock` and a `lowram` profile in Omar's config, update the installed skill.
