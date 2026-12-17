@@ -359,6 +359,25 @@ fn descends_from(mut pid: i64, ancestor: i64) -> bool {
 /// service_models: also count models loaded by the service itself (for `run`, which starts a second engine).
 /// skip: a pid that the caller is about to stop; it and its children are not counted.
 pub fn guard(cfg: &Config, action: &str, force: bool, service_models: bool, skip: Option<i64>) {
+    guard_capped(
+        cfg,
+        action,
+        force,
+        service_models,
+        skip,
+        (&cfg.memory_max, &cfg.memory_swap_max),
+    );
+}
+
+/// `guard`, naming the cap the command will run under (`run --memory-max` changes it).
+pub fn guard_capped(
+    cfg: &Config,
+    action: &str,
+    force: bool,
+    service_models: bool,
+    skip: Option<i64>,
+    (memory_max, memory_swap_max): (&str, &str),
+) {
     let mut problems = Vec::new();
     let others: Vec<Value> = llm_processes(cfg)
         .into_iter()
@@ -424,14 +443,14 @@ pub fn guard(cfg: &Config, action: &str, force: bool, service_models: bool, skip
         eprintln!(
             "local-ai: WARNING (--force): {action} although {text}\nlocal-ai: the RAM cap still applies (memory_max = {}, \
              memory_swap_max = {})",
-            cfg.memory_max, cfg.memory_swap_max
+            memory_max, memory_swap_max
         );
         return;
     }
     crate::die(
         &format!(
             "refusing to {action}: {text}\nOverride with --force (the RAM cap memory_max = {} still applies).",
-            cfg.memory_max
+            memory_max
         ),
         GUARD_EXIT,
     );

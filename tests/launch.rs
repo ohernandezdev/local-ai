@@ -581,6 +581,109 @@ fn a_gpu_job_waits_for_the_lock_unless_its_caller_holds_it() {
 }
 
 #[test]
+fn review_cases_of_the_gpu_lock() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = w.config("");
+    let lock = w.tmp.join("gpu.lock");
+    let env = [("LOCAL_AI_CONFIG", config.to_str().unwrap())];
+    let b = bin();
+    // the job's own script takes the lock (as produce.sh does): local-ai lets go instead of deadlocking
+    let r = sh(
+        &format!(
+            "timeout 30 {b} run --gpu -- sh -c 'exec 9>{l}; flock 9; echo got-it'",
+            b = b.display(),
+            l = lock.display()
+        ),
+        &env,
+    );
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(r.stdout.contains("got-it"), "{}", r.all());
+    assert!(
+        r.stderr.contains("the job takes the GPU lock"),
+        "{}",
+        r.stderr
+    );
+    // the caller has the file open but does not hold it, and its descriptor is not inherited (9>&-), while
+    // another process holds the lock: a wait, not "held by this session"
+    let mut holder = Command::new("flock")
+        .args([lock.to_str().unwrap(), "sleep", "3"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let t0 = Instant::now();
+    let r = sh(
+        &format!(
+            "exec 9>{l}; timeout 20 {b} run --gpu -- true 9>&-",
+            b = b.display(),
+            l = lock.display()
+        ),
+        &env,
+    );
+    holder.wait().unwrap();
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(!r.stderr.contains("held by this session"), "{}", r.stderr);
+    assert!(
+        t0.elapsed() >= Duration::from_secs(2),
+        "did not wait: {}",
+        r.stderr
+    );
+    // an inherited descriptor of a free lock is not left locked after the job
+    let r = sh(
+        &format!(
+            "exec 9>{l}; {b} run --gpu -- true; flock -n {l} echo free-after",
+            b = b.display(),
+            l = lock.display()
+        ),
+        &env,
+    );
+    assert!(r.stdout.contains("free-after"), "{}", r.all());
+}
+
+#[test]
+fn up_llm_stops_a_gpu_job_before_the_memory_guard() {
+    if !need_systemd() {
+        return;
+    }
+    let w = world();
+    let config = w.config("");
+    // a GPU job that is a llama-server: the guard would call it "another LLM" if it were still running
+    let link = w.tmp.join("llama-server");
+    std::os::unix::fs::symlink(test_exe(), &link).unwrap();
+    let mut args = vec![
+        "run".to_string(),
+        "--gpu".into(),
+        "--force".into(),
+        "--name".into(),
+        "t-llama".into(),
+        "--".into(),
+        "env".into(),
+        "LOCAL_AI_TEST_HELPER=sleep:60".into(),
+        link.display().to_string(),
+    ];
+    args.extend(helper_args());
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let job = spawn_cli(&config, &a);
+    wait_for("the job's llama-server", || {
+        json(&w.cli(&["status", "--json"]).stdout)["memory"]["llm_processes_outside_service"]
+            .as_array()
+            .is_some_and(|p| !p.is_empty())
+    });
+    let r = w.cli(&["up", "llm"]);
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(
+        r.stdout
+            .contains("t-llama: stopping GPU job local-ai-run-t-llama.scope"),
+        "{}",
+        r.stdout
+    );
+    assert!(active(LLM));
+    assert_eq!(finish(job).code, 143);
+}
+
+#[test]
 fn status_names_the_lock_holder_not_the_waiters() {
     if !need_systemd() {
         return;
@@ -859,4 +962,18 @@ fn restore_brings_back_the_saved_launch_and_stops_what_was_down() {
         "{}",
         r.stderr
     );
+    // a saved launch goes through the same checks as the command line before it reaches the drop-in
+    let forged = w.tmp.write(
+        "forged.json",
+        r#"{"services": {"comfy": {"running": true, "unit_active": true,
+            "launch": {"profile": null, "args": ["--por", "9999"]}}}}"#,
+    );
+    let r = cli(&config, &["restore", forged.to_str().unwrap()], &[]);
+    assert_eq!(r.code, 2, "{}", r.all());
+    assert!(
+        r.stderr.contains("--port can't be changed per launch"),
+        "{}",
+        r.stderr
+    );
+    assert!(!dropin().exists());
 }

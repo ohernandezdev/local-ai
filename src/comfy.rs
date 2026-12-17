@@ -143,21 +143,30 @@ pub fn resolve(cfg: &Config, profile: Option<&str>, extra: &[String]) -> Option<
         }
     }
     l.args.extend(extra.iter().cloned());
-    for a in &l.args {
-        let flag = a.split('=').next().unwrap_or("");
-        if FORBIDDEN.contains(&flag) {
-            die(
-                &format!(
-                    "{flag} can't be changed per launch: local-ai waits for ComfyUI on [comfy] port. Change the config instead"
-                ),
-                2,
-            );
-        }
-        if a.contains('\n') {
-            die("a ComfyUI argument can't contain a newline", 2);
-        }
+    if let Err(e) = check_args(&l.args) {
+        die(&e, 2);
     }
     Some(l)
+}
+
+/// Arguments a launch may not carry: a newline (it would end the ExecStart= line), or `--port` / `--listen`
+/// (also abbreviated: ComfyUI's argparse takes unambiguous prefixes such as `--por`), which would move ComfyUI off
+/// the port local-ai waits on.
+pub fn check_args(args: &[String]) -> Result<(), String> {
+    for a in args {
+        if a.contains('\n') {
+            return Err("a ComfyUI argument can't contain a newline".into());
+        }
+        let flag = a.split('=').next().unwrap_or("");
+        if flag.len() >= 4
+            && let Some(f) = FORBIDDEN.iter().find(|f| f.starts_with(flag))
+        {
+            return Err(format!(
+                "{f} can't be changed per launch: local-ai waits for ComfyUI on [comfy] port. Change the config instead"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// One argument in systemd's command-line syntax: double-quoted, `\` and `"` escaped, `%` and `$` doubled.
@@ -302,5 +311,28 @@ mod tests {
             memory_swap_max: None,
         };
         assert_eq!(l.describe(), "args: --input-directory '/w/in put'");
+    }
+
+    #[test]
+    fn port_and_listen_are_refused_even_abbreviated() {
+        let v = |a: &[&str]| check_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for bad in [
+            &["--port", "1"][..],
+            &["--por", "1"],
+            &["--listen=0.0.0.0"],
+            &["--liste"],
+            &["a\nb"],
+        ] {
+            assert!(v(bad).is_err(), "{bad:?}");
+        }
+        for ok in [
+            &["--cache-ram", "18"][..],
+            &["--l"],
+            &["--preview-method", "auto"],
+            &["--"],
+            &["-p"],
+        ] {
+            assert!(v(ok).is_ok(), "{ok:?}");
+        }
     }
 }

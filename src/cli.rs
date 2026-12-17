@@ -320,6 +320,11 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launc
             {
                 die(&system::foreign_msg(svc, s), 1);
             }
+            // GPU jobs (`run --gpu`) give the GPU back first, so the memory guard does not count them
+            for (unit, job) in gpu_jobs(cfg) {
+                crate::say!("{job}: stopping GPU job {unit} (shares the GPU with {name})");
+                run(&["systemctl", "--user", "stop", &unit], None);
+            }
             if name == "llm" && system::unit_active(svc) != Some(true) {
                 // a stray llama-server on the port is replaced, not a duplicate
                 memory::guard(
@@ -339,10 +344,6 @@ fn cmd_up(cfg: &Config, target: Option<&str>, force: bool, launch: Option<&Launc
                 );
                 system::kill(pid_of(s), 15);
                 system::sleep(3.0);
-            }
-            for (unit, job) in gpu_jobs(cfg) {
-                // the job's scope has Conflicts= on this unit: systemd stops it when the unit starts
-                crate::say!("{job}: stopping GPU job {unit} (shares the GPU with {name})");
             }
             for o in ["llm", "comfy"].into_iter().filter(|o| *o != name) {
                 let osvc = cfg.svc(o);
@@ -768,7 +769,12 @@ fn cmd_restore(cfg: &Config, file: Option<&str>, force: bool) -> Res<()> {
         } else {
             None
         };
-        cmd_up(cfg, Some(&name), false, launch.as_ref());
+        if let Some(l) = &launch
+            && let Err(err) = comfy::check_args(&l.args)
+        {
+            die(&format!("restore: {file}: services.comfy.launch: {err}"), 2);
+        }
+        cmd_up(cfg, Some(&name), force, launch.as_ref());
         if name == "llm"
             && let Some(m) = e["loaded_models"].as_array().and_then(|m| m.first())
         {
@@ -1375,7 +1381,7 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     let job_label = name.clone().unwrap_or_else(|| prog.clone());
     // The lock first (never stop a service while someone else's job holds the GPU), then free the GPU, then check RAM:
     // a ComfyUI that holds 23 GB must be gone before MemAvailable is measured.
-    let _lock = if gpu {
+    let lock = if gpu {
         job::acquire_gpu_lock(cfg)
     } else {
         None
@@ -1383,7 +1389,14 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     if gpu {
         free_gpu_for_job(cfg, &job_label, force);
     }
-    memory::guard(cfg, &format!("run {prog}"), force, true, None);
+    memory::guard_capped(
+        cfg,
+        &format!("run {prog}"),
+        force,
+        true,
+        None,
+        (&memory_max, &memory_swap_max),
+    );
     eprintln!(
         "local-ai: running in {unit}.scope (memory_max {memory_max}, memory_swap_max {memory_swap_max}, oom_score_adj {OOM_SCORE_ADJ}{})",
         if gpu { ", owns the GPU" } else { "" }
@@ -1441,7 +1454,7 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         Err(e) => crash(system::os_error_name(&e), &system::errno_text(&e)),
     };
     RUN_CHILD.store(child.id() as i32, Ordering::SeqCst);
-    let watch = job::Watch::start(cfg, unit.clone(), child.id());
+    let watch = job::Watch::start(cfg, unit.clone(), child.id(), lock);
     unsafe {
         // Ctrl-C reaches the command itself (same process group); SIGTERM/SIGHUP are passed on to it.
         libc::signal(libc::SIGINT, libc::SIG_IGN);

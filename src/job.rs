@@ -130,13 +130,16 @@ pub fn lock_status(path: &Path) -> Value {
 }
 
 /// True when the caller already holds the lock: a script that ran `exec 9>LOCK; flock 9` and then calls
-/// `local-ai run --gpu`. When the descriptor was inherited, flock() on that same descriptor answers exactly (it
-/// succeeds for the description that holds the lock, and blocks for anyone else). When it was not (a Python harness
-/// with close_fds), an ancestor that has the file open while it is locked counts as the holder.
+/// `local-ai run --gpu`. When the descriptor was inherited, flock() on that same descriptor answers exactly while the
+/// lock is held (it succeeds for the description that holds it, and blocks for anyone else). When it was not (a
+/// Python harness with close_fds), an ancestor must be one of the holders `lock_holders` finds.
 fn held_by_caller(path: &Path) -> bool {
     let Ok(target) = std::fs::canonicalize(path) else {
         return false;
     };
+    if !lock_held(path) {
+        return false; // free: take it with our own descriptor (a probe on the caller's would keep it after we exit)
+    }
     let mut inherited = false;
     if let Ok(rd) = std::fs::read_dir("/proc/self/fd") {
         for fd in rd.flatten() {
@@ -153,12 +156,16 @@ fn held_by_caller(path: &Path) -> bool {
     if inherited {
         return false; // our copy of the caller's descriptor would block: someone else holds it
     }
+    let holders: Vec<i64> = lock_holders(path)
+        .iter()
+        .filter_map(|h| h["pid"].as_i64())
+        .collect();
     let mut pid = ppid(system::getpid() as i64);
     for _ in 0..64 {
         if pid <= 1 {
             return false;
         }
-        if has_open(pid, &target) && lock_held(path) {
+        if holders.contains(&pid) {
             return true;
         }
         pid = ppid(pid);
@@ -347,6 +354,8 @@ fn read_i64(p: &str) -> Option<i64> {
 }
 
 pub struct Watch {
+    /// The GPU lock held for the job; released when the job itself waits for it.
+    lock: Arc<Mutex<Option<std::fs::File>>>,
     stop: Arc<AtomicBool>,
     peaks: Arc<Mutex<Peaks>>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -355,7 +364,10 @@ pub struct Watch {
 impl Watch {
     /// Sample until finished (memory every 0.2 s, nvidia-smi every second); stop the scope when the watchdog's limits
     /// are crossed.
-    pub fn start(cfg: &Config, scope: String, pid: u32) -> Watch {
+    pub fn start(cfg: &Config, scope: String, pid: u32, lock: Option<std::fs::File>) -> Watch {
+        let lock_path = cfg.gpu_lock.clone();
+        let lock = Arc::new(Mutex::new(lock));
+        let l2 = lock.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let peaks = Arc::new(Mutex::new(Peaks::default()));
         let (min_avail, max_growth) = (cfg.watchdog_min_available_gb, cfg.watchdog_swap_growth_gb);
@@ -383,7 +395,23 @@ impl Watch {
                     None
                 };
                 tick += 1;
-                let pids = cg.as_deref().map(cgroup_pids).unwrap_or_default();
+                // the job's own processes, once systemd-run has moved into the scope (before that: the caller's)
+                let pids = cg
+                    .as_deref()
+                    .filter(|c| c.contains(&scope))
+                    .map(cgroup_pids)
+                    .unwrap_or_default();
+                // a job script that takes the GPU lock itself (exec 9>LOCK; flock 9) would wait for us forever
+                if let Some(lp) = &lock_path
+                    && l2.lock().unwrap().is_some()
+                    && lock_entries(lp).1.iter().any(|w| pids.contains(w))
+                {
+                    l2.lock().unwrap().take();
+                    eprintln!(
+                        "local-ai: the job takes the GPU lock {} itself; released local-ai's hold on it",
+                        lp.display()
+                    );
+                }
                 {
                     let mut p = p2.lock().unwrap();
                     p.mem_available_min = Some(p.mem_available_min.map_or(avail, |m| m.min(avail)));
@@ -447,6 +475,7 @@ impl Watch {
             }
         });
         Watch {
+            lock,
             stop,
             peaks,
             handle: Some(handle),
@@ -458,6 +487,7 @@ impl Watch {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        self.lock.lock().unwrap().take(); // the job is over: release the GPU lock
         self.peaks.lock().unwrap().clone()
     }
 }
