@@ -261,6 +261,33 @@ pub fn gpu_desc(cfg: &Config) -> String {
     )
 }
 
+/// Description prefix of a ComfyUI job (`run --comfy`): a GPU job whose engine is the managed ComfyUI service.
+pub fn comfy_desc(cfg: &Config) -> String {
+    format!(
+        "local-ai run --gpu --comfy {}/{}: ",
+        cfg.svc("llm").port,
+        cfg.svc("comfy").port
+    )
+}
+
+/// The control group of a unit (`/user.slice/.../local-ai-comfy.service`), None when it has none (not running).
+pub fn unit_cgroup(unit: &str) -> Option<String> {
+    let out = system::run_stdout(
+        &[
+            "systemctl",
+            "--user",
+            "show",
+            unit,
+            "-p",
+            "ControlGroup",
+            "--value",
+        ],
+        None,
+    )?;
+    let cg = text::strip(&out).to_string();
+    (!cg.is_empty() && cg != "/").then_some(cg)
+}
+
 /// The command part of a run scope's description.
 pub fn desc_command(d: &str) -> &str {
     if d.starts_with("local-ai run") {
@@ -370,16 +397,32 @@ pub fn scope_extra(cfg: &Config, unit: &str, gpu: Option<&Value>) -> Value {
             .unwrap_or("")
             .to_string()
     };
-    let owns_gpu = get("Description").starts_with(&gpu_desc(cfg));
+    let desc = get("Description");
+    let comfy = desc.starts_with(&comfy_desc(cfg));
+    let owns_gpu = comfy || desc.starts_with(&gpu_desc(cfg));
     let pids = cgroup_pids(&get("ControlGroup"));
+    // a ComfyUI job's VRAM is ComfyUI's: the job's command is only its client
+    let engine_pids = if comfy {
+        unit_cgroup(cfg.svc("comfy").unit_arg())
+            .map(|cg| cgroup_pids(&cg))
+            .unwrap_or_default()
+    } else {
+        vec![]
+    };
+    let all: Vec<i64> = pids.iter().chain(engine_pids.iter()).copied().collect();
     let since: f64 = get("ActiveEnterTimestampMonotonic").parse().unwrap_or(0.0);
     let elapsed = if since > 0.0 {
         json!(((system::monotonic() - since / 1e6) * 10.0).round() / 10.0)
     } else {
         Value::Null
     };
-    json!({"name": run_name(unit), "gpu": owns_gpu, "pids": pids,
-           "vram_mib": vram_of(gpu, &pids), "elapsed_s": elapsed})
+    let mut v = json!({"name": run_name(unit), "gpu": owns_gpu, "pids": pids,
+           "vram_mib": vram_of(gpu, &all), "elapsed_s": elapsed});
+    if comfy {
+        v["comfy"] = json!(true);
+        v["comfy_pids"] = json!(engine_pids);
+    }
+    v
 }
 
 // ---------- watchdog and peaks ----------
@@ -437,6 +480,7 @@ impl Watch {
         lock: Option<(std::fs::File, PathBuf)>,
         watchdog: bool,
         sample_gpu: bool,
+        engine: Option<(String, String)>,
     ) -> Watch {
         let lock_path = lock.as_ref().map(|(_, p)| p.clone());
         let lock = Arc::new(Mutex::new(lock.map(|(f, _)| f)));
@@ -514,7 +558,13 @@ impl Watch {
                     .filter(|c| in_scope(c))
                     .map(cgroup_pids)
                     .unwrap_or_default();
-                *job_pids.lock().unwrap() = pids.clone();
+                // a ComfyUI job: ComfyUI's processes hold its VRAM and RAM
+                let engine_pids = engine
+                    .as_ref()
+                    .map(|(_, ecg)| cgroup_pids(ecg))
+                    .unwrap_or_default();
+                *job_pids.lock().unwrap() =
+                    pids.iter().chain(engine_pids.iter()).copied().collect();
                 // a job script that takes the GPU lock itself (exec 9>LOCK; flock 9) would wait for us forever
                 if let Some(lp) = &lock_path
                     && l2.lock().unwrap().is_some()
@@ -533,8 +583,17 @@ impl Watch {
                     if let Some(c) = cg.as_deref().filter(|c| in_scope(c)) {
                         p.in_scope = true;
                         let base = format!("/sys/fs/cgroup{c}");
-                        let now = read_i64(&format!("{base}/memory.peak"))
-                            .or_else(|| read_i64(&format!("{base}/memory.current")));
+                        let now = match &engine {
+                            // the client's and ComfyUI's memory now (ComfyUI's memory.peak predates the job)
+                            Some((_, ecg)) => {
+                                read_i64(&format!("{base}/memory.current")).map(|n| {
+                                    n + read_i64(&format!("/sys/fs/cgroup{ecg}/memory.current"))
+                                        .unwrap_or(0)
+                                })
+                            }
+                            None => read_i64(&format!("{base}/memory.peak"))
+                                .or_else(|| read_i64(&format!("{base}/memory.current"))),
+                        };
                         if let Some(n) = now {
                             p.ram_bytes = Some(p.ram_bytes.map_or(n, |m| m.max(n)));
                         }
@@ -566,6 +625,19 @@ impl Watch {
                             eprintln!("local-ai: watchdog: {w}; stopping {scope}");
                             p.watchdog = Some(w);
                             let sc = format!("{scope}.scope");
+                            if let Some((eunit, _)) = &engine {
+                                // the memory is ComfyUI's: it goes too
+                                eprintln!(
+                                    "local-ai: watchdog: stopping {eunit} (the job's ComfyUI)"
+                                );
+                                let eunit = eunit.clone();
+                                std::thread::spawn(move || {
+                                    system::run_stdout(
+                                        &["systemctl", "--user", "stop", &eunit],
+                                        None,
+                                    );
+                                });
+                            }
                             std::thread::spawn(move || {
                                 system::run_stdout(
                                     &["systemctl", "--user", "kill", "--signal=SIGTERM", &sc],

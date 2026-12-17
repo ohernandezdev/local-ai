@@ -728,7 +728,9 @@ fn cmd_status(cfg: &Config, as_json: bool) {
     }
     for r in obj["memory"]["runs"].as_array().unwrap() {
         let mut tags = Vec::new();
-        if text::truthy(&r["gpu"]) {
+        if text::truthy(&r["comfy"]) {
+            tags.push("GPU via ComfyUI".to_string());
+        } else if text::truthy(&r["gpu"]) {
             tags.push("GPU".to_string());
         }
         if let Some(v) = r["vram_mib"].as_i64().filter(|v| *v > 0) {
@@ -1399,8 +1401,8 @@ fn random_hex3() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-const RUN_USAGE: &str = "usage: local-ai run [--force] [--gpu] [--name NAME] [--watchdog] [--memory-max SIZE] \
-                         [--memory-swap-max SIZE] [--stats FILE] [--] <command> [args...]";
+const RUN_USAGE: &str = "usage: local-ai run [--force] [--gpu | --comfy [--profile NAME]] [--name NAME] [--watchdog] \
+                         [--memory-max SIZE] [--memory-swap-max SIZE] [--stats FILE] [--] <command> [args...]";
 
 /// `run --gpu`: free the GPU for a job. Managed units are stopped; a llama-server or ComfyUI started by hand (maybe
 /// another test's) is stopped only with --force; any other program on a service port is not ours to judge: left alone.
@@ -1441,7 +1443,8 @@ fn gpu_strays(cfg: &Config, force: bool) -> Vec<(&'static str, Value)> {
     strays
 }
 
-fn free_gpu_for_job(cfg: &Config, job: &str, strays: Vec<(&'static str, Value)>) {
+/// `keep_comfy`: a ComfyUI job (`run --comfy`) uses the ComfyUI service, so only the LLM is stopped.
+fn free_gpu_for_job(cfg: &Config, job: &str, strays: Vec<(&'static str, Value)>, keep_comfy: bool) {
     for (o, s) in strays {
         eprintln!(
             "local-ai: {o}: stopping unmanaged process pid {} (--force; the GPU goes to {job})",
@@ -1463,7 +1466,7 @@ fn free_gpu_for_job(cfg: &Config, job: &str, strays: Vec<(&'static str, Value)>)
     }
     for o in ["llm", "comfy"] {
         let svc = cfg.svc(o);
-        if !svc.has_unit() {
+        if !svc.has_unit() || (keep_comfy && o == "comfy") {
             continue;
         }
         if system::unit_active(svc) == Some(true) {
@@ -1480,6 +1483,8 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     let mut force = false;
     let mut gpu = false;
+    let mut comfy_job = false;
+    let mut profile: Option<String> = None;
     let mut watchdog = false;
     let mut name: Option<String> = None;
     let mut memory_max = cfg.memory_max.clone();
@@ -1498,9 +1503,9 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         };
         let takes_value = matches!(
             flag,
-            "--name" | "--memory-max" | "--memory-swap-max" | "--stats"
+            "--name" | "--memory-max" | "--memory-swap-max" | "--stats" | "--profile"
         );
-        if !takes_value && !matches!(a, "--force" | "--gpu" | "--watchdog") {
+        if !takes_value && !matches!(a, "--force" | "--gpu" | "--comfy" | "--watchdog") {
             die(
                 &format!("run: unknown option '{a}'; put the command after --"),
                 2,
@@ -1523,6 +1528,8 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         match flag {
             "--force" => force = true,
             "--gpu" => gpu = true,
+            "--comfy" => comfy_job = true,
+            "--profile" => profile = Some(value),
             "--watchdog" => watchdog = true,
             "--name" => {
                 if !job::valid_name(&value) {
@@ -1559,6 +1566,27 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     if cmd.is_empty() {
         die(RUN_USAGE, 2);
     }
+    if profile.is_some() && !comfy_job {
+        die(
+            "run: --profile goes with --comfy (a job that renders through ComfyUI)",
+            2,
+        );
+    }
+    // --comfy: a GPU job whose engine is the ComfyUI service (its command is a client of it, e.g. a render script)
+    let comfy_launch = if comfy_job {
+        gpu = true;
+        if !cfg.svc("comfy").has_unit() {
+            die(
+                "run --comfy: no ComfyUI service in this config ([comfy] command)",
+                1,
+            );
+        }
+        profile
+            .as_deref()
+            .and_then(|p| comfy::resolve(cfg, Some(p), &[]))
+    } else {
+        None
+    };
     if system::which("systemd-run").is_none() {
         die(
             "run: systemd-run not found; it needs systemd with a user manager",
@@ -1633,15 +1661,41 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         &stopping,
     );
     if gpu {
-        free_gpu_for_job(cfg, &job_label, strays);
+        free_gpu_for_job(cfg, &job_label, strays, comfy_job);
     }
+    let engine = if comfy_job {
+        let csvc = cfg.svc("comfy");
+        // without --profile the job takes ComfyUI as it runs (a launch the caller set with `up comfy ... -- ARGS`
+        // under the same lock); down, it starts with the default command
+        let launch = if profile.is_some() {
+            comfy_launch.clone()
+        } else if system::unit_active(csvc) == Some(true) {
+            comfy::current(csvc.unit_arg())
+        } else {
+            None
+        };
+        crate::out::TO_STDERR.store(true, Ordering::SeqCst);
+        cmd_up(cfg, Some("comfy"), force, launch.as_ref());
+        crate::out::TO_STDERR.store(false, Ordering::SeqCst);
+        job::unit_cgroup(csvc.unit_arg()).map(|cg| (csvc.unit_arg().to_string(), cg))
+    } else {
+        None
+    };
     eprintln!(
         "local-ai: running in {unit}.scope (memory_max {memory_max}, memory_swap_max {memory_swap_max}, oom_score_adj {OOM_SCORE_ADJ}{})",
-        if gpu { ", owns the GPU" } else { "" }
+        if comfy_job {
+            ", owns the GPU through ComfyUI"
+        } else if gpu {
+            ", owns the GPU"
+        } else {
+            ""
+        }
     );
     let desc = format!(
         "--description={}{}",
-        if gpu {
+        if comfy_job {
+            job::comfy_desc(cfg)
+        } else if gpu {
             job::gpu_desc(cfg)
         } else {
             job::RUN_DESC.to_string()
@@ -1666,10 +1720,11 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         ),
     ]);
     if gpu {
-        // `up llm` / `up comfy` stop this job, as they stop each other
+        // `up llm` / `up comfy` stop this job, as they stop each other (a ComfyUI job: only `up llm`; a conflict
+        // with the ComfyUI unit would stop the ComfyUI it uses)
         for o in ["llm", "comfy"] {
             let svc = cfg.svc(o);
-            if svc.has_unit() {
+            if svc.has_unit() && !(comfy_job && o == "comfy") {
                 c.args(["-p", &format!("Conflicts={}", svc.unit_arg())]);
             }
         }
@@ -1707,6 +1762,7 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
         lock,
         gpu || watchdog,
         gpu || stats.is_some(),
+        engine,
     );
     unsafe {
         // Ctrl-C reaches the command itself (same process group); SIGTERM/SIGHUP are passed on to it.
@@ -1797,7 +1853,7 @@ fn cmd_run(cfg: &Config, argv: &[String]) -> i32 {
     eprintln!("{}", job::summary(&prog, code, elapsed, &peaks));
     if let Some(path) = stats {
         let obj = json!({
-            "command": cmd, "unit": scope, "name": name, "gpu": gpu, "exit_code": code,
+            "command": cmd, "unit": scope, "name": name, "gpu": gpu, "comfy": comfy_job, "exit_code": code,
             "started_at": text::float_value((started_at * 1000.0).round() / 1000.0),
             "elapsed_s": text::float_value((elapsed * 10.0).round() / 10.0),
             "oom_killed": oom, "watchdog": peaks.watchdog,

@@ -11,6 +11,8 @@ const BLOCK: usize = 8192;
 
 static BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static TTY: OnceLock<bool> = OnceLock::new();
+/// Set by `run`: its own messages go to stderr (prefixed `local-ai: `), so the command's stdout is the command's alone.
+pub static TO_STDERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn tty() -> bool {
     *TTY.get_or_init(|| std::io::stdout().is_terminal())
@@ -31,6 +33,12 @@ fn broken_pipe() -> ! {
 
 /// One line of output (`print`).
 pub fn line(s: &str) {
+    if TO_STDERR.load(std::sync::atomic::Ordering::SeqCst) {
+        for l in s.lines() {
+            eprintln!("local-ai: {l}");
+        }
+        return;
+    }
     let mut b = BUF.lock().unwrap_or_else(|e| e.into_inner());
     b.extend_from_slice(s.as_bytes());
     b.push(b'\n');
