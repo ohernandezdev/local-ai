@@ -133,6 +133,28 @@ E2E through :8080 after the switch, all passing: no-model default (thinks by def
 `/v1/responses`, `/v1/completions`, image input, switches abliterated -> stock -> Cyber -> abliterated with exactly one
 engine alive after each, unknown id 404, `local-ai test`, and Firecrawl's container reaching the model.
 
+## Basalt 0.8.0 (2026-12-18)
+The default route (`qwen4-35b-a3b-abliterated`, now nokeepai's Unbound v1.2 pack) moved from 0.7.2 to
+[0.8.0](https://github.com/jesdga95/basalt/releases/tag/v0.8.0). Omar's call: adopt it with a smoke test, no A/B.
+
+- Archive `basalt-v0.8.0-linux-x64.tar.gz`: size and sha256 match the release's `release.json`, and `release.json`'s
+  minisign signature verifies against the key pinned in Basalt's `docs/release-manifest.md`
+  (`RWRhA2IaIZdjqpYwsI09d0kn79OedZqql6BE0BIpxuM49IRvLdET+a65`; checked with a small Ed25519 script, minisign is not
+  installed here; a one-byte change to the manifest fails it).
+- The venv is now `uv sync --locked` (`requirements.txt` is gone). A user-level uv `exclude-newer` cutoff makes
+  `--locked` refuse the lock, so it ran with `--no-config`; every pinned file was uploaded before 2026-12-12.
+- The CUDA runtime is linked statically: no `LD_LIBRARY_PATH` to Strata's libraries. cuBLAS 13.2.1 is found in
+  `/usr/local/cuda`. `bin/basalt doctor --port 8093` reports no problems (its default port, 8080, is the dispatcher's).
+- Flags unchanged (`--kv int8 --max-context 524288 --reasoning-effort xhigh --vision dynamic`); none was removed
+  (`--kv q4_0` was, and was not used). `xhigh` maps to `max`, which `/v1/models` now lists as `default_effort`.
+- `--gpu-plan` with those flags, Unbound and the stock pack alike: starts, verdict `ram` (7,079 of 10,240 experts in
+  RAM, 18.1 GB), VRAM reserve 544 MiB (the new default), largest int8 context that starts 939,008.
+- Smoke through `local-ai run --gpu` with the dispatcher's own command and environment: ready (`/health` loaded) in
+  13 s, `17*23` answered `391`, engine RSS 22.8 GB, VRAM 15.2 GB, run peak RAM 22.9 GB, no swap, nothing left in its
+  session after the stop.
+- 0.7.2 stays in `~/tools/basalt/`; `llm-rollback-basalt-080` puts the dispatcher back on it (restarts the LLM only if
+  it was running).
+
 ## Not measured
 - The Cyber build on Basalt: no Basalt pack exists for it.
 - Tool calls on Basalt.
