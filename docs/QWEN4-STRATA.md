@@ -1,5 +1,8 @@
 # Qwen4-35B-A3B on Strata 0.2.29 + DFlash2, RTX 5080 16 GB (2026-12-08)
 
+> History: Basalt replaced Strata as the default on 2026-12-09, and Strata was removed from this PC on 2026-12-23
+> ([BASALT.md](BASALT.md)).
+
 The LLM behind `local-ai` on the author's PC is Qwen4-35B-A3B, served by [Strata](https://github.com/Niko1221/Strata)
 through a small dispatcher in front of the llama.cpp router (machine-specific, not in this repo). This is what moving it
 from Strata 0.2.28 + the MTP drafter to Strata 0.2.29 (engine 0.1.77) + the DFlash2 drafter measured.

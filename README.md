@@ -223,7 +223,9 @@ It also covers serving a third build, sergiogmn's Qwen4-35B-A3B-Cyber, after con
 
 `docs/BASALT.md`: the same model on [Basalt](https://github.com/jesdga95/basalt) 0.7.1 with its NVFP4 pack, against
 production Strata: +8 to +13% decode at temperature 1.0, 2.3x prefill, ~8 GB less RAM. An abliterated Basalt pack
-measured the same as the official one (0 refusals of 18, GSM8K 48/50), and on this PC it is now the default model.
+measured the same as the official one (0 refusals of 18, GSM8K 48/50), and on this PC it is now the default model. It runs on
+Basalt 0.11.0 with Unbound v2.0 since 2026-12-23: +16 to +18% decode over 0.8.0 with v1.2. Strata and llama.cpp were
+removed from this PC that day; the CLI still supports both.
 
 ## Tests
 
@@ -232,6 +234,8 @@ cargo test --release                        # everything below except the real-s
 cargo clippy --all-targets -- -D warnings && cargo fmt --check
 cargo test --release --test e2e_real -- --ignored --nocapture   # by hand: drives the real services (see below)
 ```
+
+Run it with no LLM loaded (`local-ai unload`): the memory guard sees a real engine and refuses the test jobs.
 
 - Unit tests: output formats, the monitor's parser on real llama.cpp journal lines, its rendering, HTTP error wording.
 - `tests/cli.rs`: the binary against a temporary config: usage errors, presets, a fake `nvidia-smi` on `PATH`, which
