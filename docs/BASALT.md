@@ -200,6 +200,22 @@ No rollback is kept on disk: going back means downloading 0.8.0 and the v1.2 pac
 `807a5655cb37`, sha256 `619e70d3...`). Raw data and scripts:
 `~/tools/bench/update-20261223/`.
 
+## Strata and llama.cpp removed from this PC (2026-12-23)
+Their Qwen4 model files had been deleted on 2026-12-18, so no route to them worked. Now the engines are gone too, and
+Basalt is the only one behind `local-ai`. The comparisons above stay as records.
+
+- `llm-dispatch` no longer starts a llama.cpp router. It answers the router API itself (`/health`, `/models`,
+  `/models/load`, `/models/unload`), so `local-ai status|models|load|unload|test|monitor` work without any change in this repo.
+- `qwen4-35b-a3b` and `qwen4-35b-a3b-cyber` answer 404. Before, a request for either stopped the running model and then
+  failed.
+- Polling `/slots` and `/metrics` never starts or stops the engine; with no model loaded they answer 503. An open
+  `local-ai monitor` used to break a model load, and no longer does.
+- `[llm] models_ini` lists the Basalt pack, which is what `local-ai models` prints while the endpoint is down.
+- Checked: 32 checks of the dispatcher against a fake engine (concurrent cold requests, unload with a stream in flight, a
+  client that leaves, a killed engine, a failed start, shutdown); then on the real one, a chat through the OpenAI and the
+  Anthropic API, Claude Code with a tool call, unload and reload, and a start with the pack out of the page cache (8.4 s
+  to the first answer).
+
 ## Not measured
 - Unbound v2.0: refusals, GSM8K and HumanEval+ (v1.2 had 0/18 refusals).
 - The Cyber build on Basalt: no Basalt pack exists for it.
